@@ -23,6 +23,22 @@ use std::time::Duration;
 const DEFAULT_BIND: &str = "127.0.0.1:5394";
 const DEFAULT_TOKEN: &str = "dota2-tips";
 const DEFAULT_OUT: &str = "captures";
+pub const MAX_GSI_BODY_BYTES: u64 = 4 * 1024 * 1024;
+
+pub enum ReadBodyError {
+    TooLarge,
+    Io(std::io::Error),
+}
+
+pub fn read_bounded_body<R: Read>(reader: R) -> Result<Vec<u8>, ReadBodyError> {
+    let mut bytes = Vec::new();
+    let mut limited = reader.take(MAX_GSI_BODY_BYTES + 1);
+    limited.read_to_end(&mut bytes).map_err(ReadBodyError::Io)?;
+    if bytes.len() as u64 > MAX_GSI_BODY_BYTES {
+        return Err(ReadBodyError::TooLarge);
+    }
+    Ok(bytes)
+}
 
 struct Options {
     bind: String,
@@ -34,20 +50,25 @@ struct Options {
 }
 
 fn main() -> ExitCode {
-    enable_utf8_console();
     let options = match Options::from_args() {
         Ok(options) => options,
         Err(ArgError::Help) => {
+            attach_parent_console();
+            enable_utf8_console();
             println!("{}", help_text());
             return ExitCode::SUCCESS;
         }
         Err(ArgError::Message(message)) => {
+            attach_parent_console();
+            enable_utf8_console();
             eprintln!("{message}");
             return ExitCode::from(2);
         }
     };
 
     if options.self_test {
+        attach_parent_console();
+        enable_utf8_console();
         return match run_self_test() {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
@@ -58,15 +79,20 @@ fn main() -> ExitCode {
     }
 
     if !options.capture && !options.save_all {
+        enable_utf8_console();
         return match ui::run(options.bind, options.token) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
+                attach_parent_console();
+                enable_utf8_console();
                 eprintln!("{message}");
                 ExitCode::from(1)
             }
         };
     }
 
+    attach_parent_console();
+    enable_utf8_console();
     if let Err(message) = serve(&options) {
         eprintln!("{message}");
         return ExitCode::from(1);
@@ -95,7 +121,11 @@ fn serve(options: &Options) -> Result<(), String> {
 
     for mut request in server.incoming_requests() {
         if request.method() == &tiny_http::Method::Get {
-            let count = catalog.lock().expect("catalog lock").fields.len();
+            let count = catalog
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .fields
+                .len();
             let body = format!("已记录 {count} 个字段路径。详见输出目录里的 fields.txt。\n");
             let _ = request.respond(tiny_http::Response::from_string(body));
             continue;
@@ -106,12 +136,19 @@ fn serve(options: &Options) -> Result<(), String> {
             continue;
         }
 
-        let mut bytes = Vec::new();
-        if let Err(error) = request.as_reader().read_to_end(&mut bytes) {
-            eprintln!("读取请求失败：{error}");
-            let _ = request.respond(text_response(400, "unreadable body"));
-            continue;
-        }
+        let bytes = match read_bounded_body(request.as_reader()) {
+            Ok(bytes) => bytes,
+            Err(ReadBodyError::TooLarge) => {
+                eprintln!("已拒绝过大请求体（超过 {} 字节）", MAX_GSI_BODY_BYTES);
+                let _ = request.respond(text_response(413, "payload too large"));
+                continue;
+            }
+            Err(ReadBodyError::Io(error)) => {
+                eprintln!("读取请求失败：{error}");
+                let _ = request.respond(text_response(400, "unreadable body"));
+                continue;
+            }
+        };
 
         let value: Value = match serde_json::from_slice(&bytes) {
             Ok(value) => value,
@@ -133,7 +170,7 @@ fn serve(options: &Options) -> Result<(), String> {
         accepted += 1;
         let state = game_state(&value).unwrap_or("unknown").to_string();
         let new_paths = {
-            let mut catalog = catalog.lock().expect("catalog lock");
+            let mut catalog = catalog.lock().unwrap_or_else(|e| e.into_inner());
             let new_paths = catalog.observe(&value);
             if let Err(error) = catalog.write_reports(&out_dir, &value) {
                 eprintln!("写入字段报告失败：{error}");
@@ -146,7 +183,7 @@ fn serve(options: &Options) -> Result<(), String> {
             richest_leaves.insert(state.clone(), leaf_count);
             match catalog
                 .lock()
-                .expect("catalog lock")
+                .unwrap_or_else(|e| e.into_inner())
                 .save_sample(&out_dir, &state, &value)
             {
                 Ok(path) => println!("已更新样本 {}", path.display()),
@@ -164,7 +201,11 @@ fn serve(options: &Options) -> Result<(), String> {
 
         println!(
             "第 {accepted} 包  {marker}  字段 {}  新增 {}",
-            catalog.lock().expect("catalog lock").fields.len(),
+            catalog
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .fields
+                .len(),
             new_paths.len(),
             marker = marker(&value),
         );
@@ -220,7 +261,8 @@ fn write_numbered(path: &Path, value: &Value) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, serde_json::to_vec_pretty(value).unwrap())
+    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    fs::write(path, bytes)
 }
 
 fn text_response(status: u16, body: &'static str) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
@@ -299,10 +341,10 @@ fn post_json(bind: &str, body: &str) -> Result<(), String> {
 
 fn wait_for_file(path: &Path, needle: &str) -> Result<String, String> {
     for _ in 0..40 {
-        if let Ok(text) = fs::read_to_string(path) {
-            if text.contains(needle) {
-                return Ok(text);
-            }
+        if let Ok(text) = fs::read_to_string(path)
+            && text.contains(needle)
+        {
+            return Ok(text);
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -361,9 +403,24 @@ impl Options {
 
 fn help_text() -> String {
     format!(
-        "用法：dota2-tips [--bind {DEFAULT_BIND}] [--token {DEFAULT_TOKEN}]\n       dota2-tips --capture [--out {DEFAULT_OUT}] [--save-all] [--self-test]\n点窗口右上角「设置」，可在里面安装或卸载 Dota 配置。采集字段仍用 --capture。"
+        "用法：dota2-tips [--bind {DEFAULT_BIND}] [--token {DEFAULT_TOKEN}]\n       dota2-tips --capture [--out {DEFAULT_OUT}] [--save-all] [--self-test]\n右键系统托盘图标可进入「HUD 编辑模式」或「设置」（含 Dota 自动安装/卸载）。采集字段仍用 --capture。"
     )
 }
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
 
 #[cfg(windows)]
 fn enable_utf8_console() {

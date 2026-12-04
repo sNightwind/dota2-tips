@@ -659,7 +659,7 @@ pub fn display_hero(unit: &str, language: &str, hero_name: &str) -> String {
 }
 
 pub fn initials(name: &str) -> String {
-    name.split_whitespace()
+    name.split(|ch: char| ch.is_whitespace() || ch == '-')
         .filter_map(|word| word.chars().find(|ch| ch.is_ascii_alphabetic()))
         .map(|ch| ch.to_ascii_uppercase())
         .collect()
@@ -684,6 +684,63 @@ pub fn display_item(name: &str) -> String {
     prettify(bare)
 }
 
+pub fn short_item_name(raw_name: &str, display_title: &str) -> String {
+    let bare = raw_name.strip_prefix("item_").unwrap_or(raw_name);
+    match bare {
+        "tpscroll" => return "TP".to_string(),
+        "blink" | "overwhelming_blink" | "swift_blink" | "arcane_blink" => {
+            return "BLK".to_string();
+        }
+        "black_king_bar" => return "BKB".to_string(),
+        "manta" => return "MNT".to_string(),
+        "bottle" => return "BTL".to_string(),
+        "refresher" => return "REF".to_string(),
+        "sheepstick" => return "HEX".to_string(),
+        "shivas_guard" => return "SHV".to_string(),
+        "silver_edge" => return "SE".to_string(),
+        "invis_sword" => return "SB".to_string(),
+        "force_staff" => return "FS".to_string(),
+        "hurricane_pike" => return "PIKE".to_string(),
+        "lotus_orb" => return "LTS".to_string(),
+        "sphere" => return "LNK".to_string(),
+        "hand_of_midas" => return "MDS".to_string(),
+        "travel_boots" | "travel_boots_2" => return "BOT".to_string(),
+        "phase_boots" => return "PHS".to_string(),
+        "arcane_boots" => return "ARC".to_string(),
+        "guardian_greaves" => return "GRV".to_string(),
+        "crimson_guard" => return "CRM".to_string(),
+        "pipe" => return "PIPE".to_string(),
+        "mekansm" => return "MEK".to_string(),
+        "glimmer_cape" => return "GLM".to_string(),
+        "ghost" => return "GHST".to_string(),
+        "ethereal_blade" => return "EB".to_string(),
+        "cyclone" | "wind_waker" => return "EUL".to_string(),
+        "orchid" => return "ORC".to_string(),
+        "bloodthorn" => return "BTH".to_string(),
+        "abyssal_blade" => return "ABY".to_string(),
+        "satanic" => return "SAT".to_string(),
+        "mjollnir" => return "MJL".to_string(),
+        "gungir" => return "GNG".to_string(),
+        "nullifier" => return "NUL".to_string(),
+        "disperser" => return "DSP".to_string(),
+        "harpoon" => return "HRP".to_string(),
+        _ => {}
+    }
+    let words: Vec<&str> = display_title.split_whitespace().collect();
+    if words.len() >= 2 {
+        let abbr: String = words
+            .iter()
+            .filter_map(|w| w.chars().next())
+            .map(|c| c.to_ascii_uppercase())
+            .take(4)
+            .collect();
+        if !abbr.is_empty() {
+            return abbr;
+        }
+    }
+    display_title.chars().take(4).collect::<String>().to_uppercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,8 +748,13 @@ mod tests {
     #[test]
     fn short_names_use_english_initials() {
         assert_eq!(initials("Phantom Assassin"), "PA");
+        assert_eq!(initials("Anti-Mage"), "AM");
         assert_eq!(initials("Keeper of the Light"), "KOTL");
         assert_eq!(initials("Queen of Pain"), "QOP");
+        assert_eq!(
+            display_hero("npc_dota_hero_antimage", "zh", "short"),
+            "AM"
+        );
         assert_eq!(
             display_hero("npc_dota_hero_phantom_assassin", "zh", "short"),
             "PA"
@@ -716,6 +778,12 @@ mod tests {
         assert_eq!(
             display_hero("npc_dota_hero_dragon_knight", "zh", "both"),
             "龙骑士DK"
+        );
+        assert_eq!(short_item_name("item_tpscroll", "Tpscroll"), "TP");
+        assert_eq!(short_item_name("item_blink", "Blink"), "BLK");
+        assert_eq!(
+            short_item_name("item_black_king_bar", "Black King Bar"),
+            "BKB"
         );
     }
 }

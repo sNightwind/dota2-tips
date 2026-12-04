@@ -1,5 +1,6 @@
 //! 把 GSI 配置写入本机 Dota，并在 Steam 退出后修改 Dota 2 的启动项。
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -8,12 +9,16 @@ const GSI_CFG: &str = include_str!("../gamestate_integration_dota2_tips.cfg");
 const CFG_NAME: &str = "gamestate_integration_dota2_tips.cfg";
 const LAUNCH_FLAG: &str = "-gamestateintegration";
 const APP_ID: &str = "570";
+const GSI_URI_HOST: &str = "127.0.0.1:5394";
+const GSI_URI_LOCALHOST: &str = "localhost:5394";
+const GSI_TOKEN: &str = "dota2-tips";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CfgPresence {
     Unknown,
     Absent,
     Same,
+    OtherFile(String),
     Different,
     Unreadable(String),
 }
@@ -24,22 +29,75 @@ pub enum Note {
     WindowsOnly,
     SteamNotFound,
     DotaNotFound,
-    MultiAccount,
     NoAccount,
-    LocalconfigMissing,
     Error(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SetupStatus {
-    pub dota_dir: Option<PathBuf>,
-    pub cfg: CfgPresence,
-    pub persona: Option<String>,
-    pub flag_present: bool,
+pub struct SteamAccount {
+    pub id: u32,
+    pub persona: String,
+    pub most_recent: bool,
+    pub timestamp: u64,
+    pub localconfig: Option<PathBuf>,
     pub launch_readable: bool,
+    pub flag_present: bool,
+    pub error: Option<String>,
+}
+
+impl SteamAccount {
+    pub fn display_name(&self) -> String {
+        if self.persona.is_empty() {
+            format!("ID {}", self.id)
+        } else {
+            format!("{} ({})", self.persona, self.id)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountTarget {
+    Single(u32),
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupStatus {
+    pub steam_dir: Option<PathBuf>,
+    pub dota_dir: Option<PathBuf>,
+    pub cfg_file: Option<PathBuf>,
+    pub cfg: CfgPresence,
+    pub accounts: Vec<SteamAccount>,
     pub steam_running: bool,
     pub steam_found: bool,
     pub notes: Vec<Note>,
+}
+
+impl SetupStatus {
+    pub fn pick_default_account_id(&self, saved: Option<u32>) -> Option<u32> {
+        if let Some(id) = saved
+            && self.accounts.iter().any(|acc| acc.id == id)
+        {
+            return Some(id);
+        }
+        if self.accounts.len() == 1 {
+            return Some(self.accounts[0].id);
+        }
+        if let Some(acc) = self.accounts.iter().find(|acc| acc.most_recent) {
+            return Some(acc.id);
+        }
+        if let Some(acc) = self.accounts.iter().find(|acc| acc.flag_present) {
+            return Some(acc.id);
+        }
+        if let Some(acc) = self.accounts.iter().find(|acc| acc.localconfig.is_some()) {
+            return Some(acc.id);
+        }
+        self.accounts.first().map(|acc| acc.id)
+    }
+
+    pub fn account_by_id(&self, id: u32) -> Option<&SteamAccount> {
+        self.accounts.iter().find(|acc| acc.id == id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +116,13 @@ pub enum LaunchOutcome {
     AlreadyPresent,
     Removed,
     AlreadyAbsent,
+    Batch {
+        updated: usize,
+        already: usize,
+        skipped_missing: usize,
+        skipped_steam_running: usize,
+        failed: Vec<(String, String)>,
+    },
     SkippedSteamRunning,
     SkippedNoSteam,
     SkippedNoAccount,
@@ -73,34 +138,22 @@ pub struct ActionReport {
     pub launch: LaunchOutcome,
 }
 
-struct Found {
-    steam_found: bool,
-    dota_dir: Option<PathBuf>,
-    cfg: CfgPresence,
-    persona: Option<String>,
-    localconfig: Option<PathBuf>,
-    launch_options_known: bool,
-    flag_present: bool,
-    steam_running: bool,
-    account_problem: bool,
-    notes: Vec<Note>,
-}
-
 pub fn probe() -> SetupStatus {
-    discover().into_status()
+    discover()
 }
 
-pub fn install() -> ActionReport {
-    run_action(true)
+pub fn install(target: Option<AccountTarget>) -> ActionReport {
+    run_action(true, target)
 }
 
-pub fn uninstall() -> ActionReport {
-    run_action(false)
+pub fn uninstall(target: Option<AccountTarget>) -> ActionReport {
+    run_action(false, target)
 }
 
-fn run_action(install: bool) -> ActionReport {
+fn run_action(install: bool, target: Option<AccountTarget>) -> ActionReport {
     #[cfg(not(windows))]
     {
+        let _ = target;
         return ActionReport {
             install,
             status: probe(),
@@ -110,131 +163,178 @@ fn run_action(install: bool) -> ActionReport {
     }
     #[cfg(windows)]
     {
-        let found = discover();
+        let status = discover();
         let cfg = if install {
-            install_cfg_from(&found)
+            install_cfg_from(&status)
         } else {
-            remove_cfg_from(&found)
+            remove_cfg_from(&status)
         };
-        let launch = apply_launch(&found, install);
+        let resolved_target = target.or_else(|| {
+            status
+                .pick_default_account_id(None)
+                .map(AccountTarget::Single)
+        });
+        let launch = apply_launch(&status, resolved_target, install, steam_running);
         ActionReport {
             install,
-            status: discover().into_status(),
+            status: discover(),
             cfg,
             launch,
         }
     }
 }
 
-impl Found {
+impl SetupStatus {
     fn empty() -> Self {
         Self {
-            steam_found: false,
+            steam_dir: None,
             dota_dir: None,
+            cfg_file: None,
             cfg: CfgPresence::Unknown,
-            persona: None,
-            localconfig: None,
-            launch_options_known: false,
-            flag_present: false,
+            accounts: Vec::new(),
             steam_running: false,
-            account_problem: false,
+            steam_found: false,
             notes: Vec::new(),
-        }
-    }
-
-    fn into_status(self) -> SetupStatus {
-        SetupStatus {
-            dota_dir: self.dota_dir,
-            cfg: self.cfg,
-            persona: self.persona,
-            flag_present: self.flag_present,
-            launch_readable: self.launch_options_known,
-            steam_running: self.steam_running,
-            steam_found: self.steam_found,
-            notes: self.notes,
         }
     }
 }
 
 #[cfg(windows)]
-fn discover() -> Found {
-    let mut found = Found::empty();
-    found.steam_running = steam_running();
+fn discover() -> SetupStatus {
+    let mut status = SetupStatus::empty();
+    status.steam_running = steam_running();
     let Some(steam_dir) = steam_dir_from_registry() else {
-        found.notes.push(Note::SteamNotFound);
-        return found;
+        status.notes.push(Note::SteamNotFound);
+        return status;
     };
-    found.steam_found = true;
-    found.dota_dir = find_dota_dir(&steam_dir);
-    if let Some(dir) = &found.dota_dir {
+    status.steam_found = true;
+    status.steam_dir = Some(steam_dir.clone());
+    status.dota_dir = find_dota_dir(&steam_dir);
+    if let Some(dir) = &status.dota_dir {
         let path = cfg_path(dir);
-        found.cfg = cfg_presence(&path);
+        status.cfg_file = Some(path);
+        status.cfg = cfg_presence_in_dota(dir);
     } else {
-        found.notes.push(Note::DotaNotFound);
+        status.notes.push(Note::DotaNotFound);
     }
-    match read_utf8(&steam_dir.join("config").join("loginusers.vdf")) {
-        Ok(text) => match pick_account(&text) {
-            Ok(account) => {
-                if !account.persona.is_empty() {
-                    found.persona = Some(account.persona);
-                }
-                let path = steam_dir
-                    .join("userdata")
-                    .join(account.id.to_string())
-                    .join("config")
-                    .join("localconfig.vdf");
-                if path.is_file() {
-                    found.localconfig = Some(path.clone());
-                    match read_encoded(&path) {
-                        Ok((body, _)) => match launch_state(&body) {
-                            Ok(state) => {
-                                found.flag_present = state.flag;
-                                found.launch_options_known = true;
-                            }
-                            Err(error) => found.notes.push(Note::Error(error)),
-                        },
-                        Err(error) => found.notes.push(Note::Error(error)),
-                    }
-                } else {
-                    found.notes.push(Note::LocalconfigMissing);
-                }
-            }
-            Err(AccountPickError::Multi) => {
-                found.account_problem = true;
-                found.notes.push(Note::MultiAccount);
-            }
-            Err(AccountPickError::None) => {
-                found.account_problem = true;
-                found.notes.push(Note::NoAccount);
-            }
-            Err(AccountPickError::Read(error)) => {
-                found.account_problem = true;
-                found.notes.push(Note::Error(error));
-            }
-        },
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            found.account_problem = true;
-            found.notes.push(Note::NoAccount);
-        }
-        Err(error) => {
-            found.account_problem = true;
-            found
-                .notes
-                .push(Note::Error(format!("无法读取 loginusers.vdf：{error}")));
-        }
+
+    let (accounts, mut notes) = discover_accounts(&steam_dir);
+    status.accounts = accounts;
+    status.notes.append(&mut notes);
+    if status.accounts.is_empty() {
+        status.notes.push(Note::NoAccount);
     }
-    found
+    status
 }
 
 #[cfg(not(windows))]
-fn discover() -> Found {
-    let mut found = Found::empty();
-    found.notes.push(Note::WindowsOnly);
-    found
+fn discover() -> SetupStatus {
+    let mut status = SetupStatus::empty();
+    status.notes.push(Note::WindowsOnly);
+    status
 }
 
-fn install_cfg_from(found: &Found) -> CfgOutcome {
-    let Some(dir) = &found.dota_dir else {
+fn discover_accounts(steam_dir: &Path) -> (Vec<SteamAccount>, Vec<Note>) {
+    struct Seed {
+        persona: String,
+        most_recent: bool,
+        timestamp: u64,
+    }
+
+    let mut seeds: BTreeMap<u32, Seed> = BTreeMap::new();
+    let mut notes = Vec::new();
+
+    match read_utf8(&steam_dir.join("config").join("loginusers.vdf")) {
+        Ok(text) => match parse_loginusers(&text) {
+            Ok(rows) => {
+                for row in rows {
+                    seeds.insert(
+                        row.id,
+                        Seed {
+                            persona: row.persona,
+                            most_recent: row.most_recent,
+                            timestamp: row.timestamp,
+                        },
+                    );
+                }
+            }
+            Err(error) => notes.push(Note::Error(error)),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => notes.push(Note::Error(format!("无法读取 loginusers.vdf：{error}"))),
+    }
+
+    // 补充扫描 userdata 目录，避免未记录在 loginusers.vdf 的本地账号被漏掉
+    let userdata = steam_dir.join("userdata");
+    if let Ok(entries) = fs::read_dir(&userdata) {
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Ok(id) = name.parse::<u32>() else {
+                continue;
+            };
+            if id == 0 {
+                continue;
+            }
+            let local_cfg = entry.path().join("config").join("localconfig.vdf");
+            if local_cfg.is_file() {
+                seeds.entry(id).or_insert(Seed {
+                    persona: String::new(),
+                    most_recent: false,
+                    timestamp: 0,
+                });
+            }
+        }
+    }
+
+    let mut accounts = Vec::with_capacity(seeds.len());
+    for (id, seed) in seeds {
+        let local_path = steam_dir
+            .join("userdata")
+            .join(id.to_string())
+            .join("config")
+            .join("localconfig.vdf");
+        let (localconfig, launch_readable, flag_present, error) = if local_path.is_file() {
+            match read_encoded(&local_path) {
+                Ok((body, _)) => match launch_state(&body) {
+                    Ok(state) => (Some(local_path), true, state.flag, None),
+                    Err(err) => (Some(local_path), false, false, Some(err)),
+                },
+                Err(err) => (Some(local_path), false, false, Some(err)),
+            }
+        } else {
+            (None, false, false, None)
+        };
+        accounts.push(SteamAccount {
+            id,
+            persona: seed.persona,
+            most_recent: seed.most_recent,
+            timestamp: seed.timestamp,
+            localconfig,
+            launch_readable,
+            flag_present,
+            error,
+        });
+    }
+
+    accounts.sort_by(|a, b| {
+        b.most_recent
+            .cmp(&a.most_recent)
+            .then_with(|| b.timestamp.cmp(&a.timestamp))
+            .then_with(|| b.flag_present.cmp(&a.flag_present))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    (accounts, notes)
+}
+
+#[cfg(any(windows, test))]
+fn install_cfg_from(status: &SetupStatus) -> CfgOutcome {
+    let Some(dir) = &status.dota_dir else {
         return CfgOutcome::SkippedNoDota;
     };
     match write_cfg(dir) {
@@ -243,8 +343,9 @@ fn install_cfg_from(found: &Found) -> CfgOutcome {
     }
 }
 
-fn remove_cfg_from(found: &Found) -> CfgOutcome {
-    let Some(dir) = &found.dota_dir else {
+#[cfg(any(windows, test))]
+fn remove_cfg_from(status: &SetupStatus) -> CfgOutcome {
+    let Some(dir) = &status.dota_dir else {
         return CfgOutcome::SkippedNoDota;
     };
     match remove_cfg(dir) {
@@ -253,40 +354,184 @@ fn remove_cfg_from(found: &Found) -> CfgOutcome {
     }
 }
 
-#[cfg(windows)]
-fn apply_launch(found: &Found, install: bool) -> LaunchOutcome {
-    if !found.steam_found {
+#[cfg(any(windows, test))]
+fn apply_launch(
+    status: &SetupStatus,
+    target: Option<AccountTarget>,
+    install: bool,
+    is_steam_running: impl Fn() -> bool,
+) -> LaunchOutcome {
+    if !status.steam_found {
         return LaunchOutcome::SkippedNoSteam;
     }
-    let Some(path) = &found.localconfig else {
-        return if found.account_problem {
-            LaunchOutcome::SkippedNoAccount
-        } else {
-            LaunchOutcome::SkippedNoFile
-        };
+    let Some(target) = target else {
+        return LaunchOutcome::SkippedNoAccount;
     };
-    if found.launch_options_known && install && found.flag_present {
-        return LaunchOutcome::AlreadyPresent;
+
+    match target {
+        AccountTarget::Single(id) => {
+            let Some(account) = status.account_by_id(id) else {
+                return LaunchOutcome::SkippedNoAccount;
+            };
+            apply_launch_single(account, install, &is_steam_running)
+        }
+        AccountTarget::All => {
+            if status.accounts.is_empty() {
+                return LaunchOutcome::SkippedNoAccount;
+            }
+            let mut updated = 0_usize;
+            let mut already = 0_usize;
+            let mut skipped_missing = 0_usize;
+            let mut skipped_steam_running = 0_usize;
+            let mut failed = Vec::new();
+
+            for account in &status.accounts {
+                match apply_launch_single(account, install, &is_steam_running) {
+                    LaunchOutcome::Added | LaunchOutcome::Removed => updated += 1,
+                    LaunchOutcome::AlreadyPresent | LaunchOutcome::AlreadyAbsent => already += 1,
+                    LaunchOutcome::SkippedNoFile => skipped_missing += 1,
+                    LaunchOutcome::SkippedSteamRunning => skipped_steam_running += 1,
+                    LaunchOutcome::Failed(err) => failed.push((account.display_name(), err)),
+                    _ => {}
+                }
+            }
+
+            if skipped_steam_running > 0 && updated == 0 && failed.is_empty() {
+                return LaunchOutcome::SkippedSteamRunning;
+            }
+            LaunchOutcome::Batch {
+                updated,
+                already,
+                skipped_missing,
+                skipped_steam_running,
+                failed,
+            }
+        }
     }
-    if found.launch_options_known && !install && !found.flag_present {
-        return LaunchOutcome::AlreadyAbsent;
-    }
-    write_launch(path, install, steam_running)
 }
 
-fn cfg_path(dota_dir: &Path) -> PathBuf {
+#[cfg(any(windows, test))]
+fn apply_launch_single(
+    account: &SteamAccount,
+    install: bool,
+    is_steam_running: &impl Fn() -> bool,
+) -> LaunchOutcome {
+    let Some(path) = &account.localconfig else {
+        return LaunchOutcome::SkippedNoFile;
+    };
+    if account.launch_readable && install && account.flag_present {
+        return LaunchOutcome::AlreadyPresent;
+    }
+    if account.launch_readable && !install && !account.flag_present {
+        return LaunchOutcome::AlreadyAbsent;
+    }
+    write_launch(path, install, is_steam_running)
+}
+
+fn cfg_dir(dota_dir: &Path) -> PathBuf {
     dota_dir
         .join("game")
         .join("dota")
         .join("cfg")
         .join("gamestate_integration")
-        .join(CFG_NAME)
+}
+
+fn cfg_path(dota_dir: &Path) -> PathBuf {
+    cfg_dir(dota_dir).join(CFG_NAME)
+}
+
+fn normalize_cfg_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+fn looks_like_compatible_cfg(text: &str) -> bool {
+    let Ok(doc) = parse_document(text) else {
+        return false;
+    };
+    for entry in &doc {
+        let Vals::Obj(root) = &entry.value else {
+            continue;
+        };
+        let uri_ok = entry_str(root, "uri").is_some_and(|uri| {
+            let lower = uri.to_ascii_lowercase();
+            lower.contains(GSI_URI_HOST) || lower.contains(GSI_URI_LOCALHOST)
+        });
+        let token_ok = nested_objs(&root.entries, "auth")
+            .into_iter()
+            .any(|auth| entry_str(auth, "token").as_deref() == Some(GSI_TOKEN));
+        if uri_ok && token_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn cfg_presence_in_dota(dota_dir: &Path) -> CfgPresence {
+    let primary = cfg_path(dota_dir);
+    match cfg_presence(&primary) {
+        CfgPresence::Absent => {
+            if let Some(other_name) = find_other_compatible_cfg(&cfg_dir(dota_dir)) {
+                CfgPresence::OtherFile(other_name)
+            } else {
+                CfgPresence::Absent
+            }
+        }
+        other => other,
+    }
+}
+
+fn find_other_compatible_cfg(dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut names: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("cfg"))
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.eq_ignore_ascii_case(CFG_NAME))
+        })
+        .collect();
+    names.sort();
+    for path in names {
+        let Ok(text) = read_utf8(&path) else {
+            continue;
+        };
+        if looks_like_compatible_cfg(&text)
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
 }
 
 fn cfg_presence(path: &Path) -> CfgPresence {
     match fs::read(path) {
-        Ok(bytes) if bytes == GSI_CFG.as_bytes() => CfgPresence::Same,
-        Ok(_) => CfgPresence::Different,
+        Ok(bytes) => {
+            if bytes == GSI_CFG.as_bytes() {
+                return CfgPresence::Same;
+            }
+            if let Ok(text) = std::str::from_utf8(
+                bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes),
+            ) && normalize_cfg_text(text) == normalize_cfg_text(GSI_CFG)
+            {
+                return CfgPresence::Same;
+            }
+            CfgPresence::Different
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => CfgPresence::Absent,
         Err(error) => CfgPresence::Unreadable(error.to_string()),
     }
@@ -294,7 +539,7 @@ fn cfg_presence(path: &Path) -> CfgPresence {
 
 fn write_cfg(dota_dir: &Path) -> Result<CfgOutcome, String> {
     let path = cfg_path(dota_dir);
-    if fs::read(&path).ok().as_deref() == Some(GSI_CFG.as_bytes()) {
+    if matches!(cfg_presence(&path), CfgPresence::Same) {
         return Ok(CfgOutcome::Already);
     }
     replace_bytes(&path, GSI_CFG.as_bytes())
@@ -317,15 +562,9 @@ fn replace_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let tmp = sibling(path, "tmp");
     fs::write(&tmp, bytes)?;
-    if fs::rename(&tmp, path).is_ok() {
-        return Ok(());
-    }
-    if path.exists() {
-        fs::remove_file(path)?;
-    }
-    if fs::rename(&tmp, path).is_err() {
-        fs::write(path, bytes)?;
+    if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
     Ok(())
 }
@@ -341,22 +580,63 @@ fn find_dota_dir(steam_dir: &Path) -> Option<PathBuf> {
             push_unique(&mut libs, PathBuf::from(lib));
         }
     }
+
+    let mut candidates: Vec<(u8, PathBuf)> = Vec::new();
     for lib in libs {
         let manifest = lib
             .join("steamapps")
             .join(format!("appmanifest_{APP_ID}.acf"));
-        let Ok(text) = read_utf8(&manifest) else {
-            continue;
+        let mut dir_names = Vec::new();
+        let has_manifest = if let Ok(text) = read_utf8(&manifest) {
+            if let Some(installdir) = manifest_installdir(&text) {
+                dir_names.push(installdir);
+            }
+            true
+        } else {
+            false
         };
-        let Some(installdir) = manifest_installdir(&text) else {
-            continue;
-        };
-        let dir = lib.join("steamapps").join("common").join(installdir);
-        if dir.join("game").join("dota").is_dir() {
-            return Some(dir);
+        if !dir_names.iter().any(|n| n.eq_ignore_ascii_case("dota 2 beta")) {
+            dir_names.push("dota 2 beta".to_string());
+        }
+
+        for installdir in dir_names {
+            let dir = lib.join("steamapps").join("common").join(&installdir);
+            if !dir.join("game").join("dota").is_dir() {
+                continue;
+            }
+            let has_exe = dir
+                .join("game")
+                .join("bin")
+                .join("win64")
+                .join("dota2.exe")
+                .is_file();
+            let has_valid_cfg = matches!(
+                cfg_presence_in_dota(&dir),
+                CfgPresence::Same | CfgPresence::OtherFile(_)
+            );
+            let mut score = 0_u8;
+            if has_exe {
+                score += 4;
+            }
+            if has_valid_cfg {
+                score += 2;
+            }
+            if has_manifest {
+                score += 1;
+            }
+            if !candidates
+                .iter()
+                .any(|(_, existing)| normalize_dir(existing) == normalize_dir(&dir))
+            {
+                candidates.push((score, dir));
+            }
         }
     }
-    None
+
+    candidates
+        .into_iter()
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, dir)| dir)
 }
 
 fn push_unique(dirs: &mut Vec<PathBuf>, path: PathBuf) {
@@ -421,15 +701,9 @@ fn write_encoded_with_backup(
         let _ = fs::remove_file(&tmp);
         return Err(format!("无法备份 localconfig.vdf：{error}"));
     }
-    if fs::rename(&tmp, path).is_err() {
-        if let Err(error) = fs::remove_file(path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("无法替换 localconfig.vdf：{error}"));
-        }
-        if let Err(error) = fs::rename(&tmp, path) {
-            let _ = fs::copy(&bak, path);
-            return Err(format!("写入启动项失败，已尝试从备份恢复：{error}"));
-        }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("无法原子替换 localconfig.vdf（原文件未改动）：{error}"));
     }
     Ok(())
 }
@@ -475,7 +749,7 @@ fn read_encoded(path: &Path) -> Result<(String, TextEncoding), String> {
 }
 
 fn decode_utf16(bytes: &[u8], le: bool) -> Result<String, String> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err("localconfig.vdf 的 UTF-16 长度无效".to_string());
     }
     let units: Vec<u16> = bytes
@@ -538,7 +812,7 @@ fn edit_launch_text(text: &str, install: bool) -> Result<Option<String>, String>
     let edited = if install {
         insert_flag(text)?
     } else {
-        delete_flag(text)?
+        delete_flag_all(text)?
     };
     if let Some(new_text) = &edited {
         let state = launch_state(new_text)?;
@@ -587,16 +861,23 @@ fn insert_flag(text: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn delete_flag(text: &str) -> Result<Option<String>, String> {
-    match locate(text)? {
-        Loc::Value { span, raw } => {
-            let Some(updated) = strip_flag(&raw) else {
-                return Ok(None);
-            };
-            Ok(Some(splice(text, span, &quote_vdf(&updated))))
+fn delete_flag_all(text: &str) -> Result<Option<String>, String> {
+    let mut current = text.to_string();
+    let mut changed = false;
+    // 若存在重复 570 节点均含该参数，循环清除全部实例
+    for _ in 0..8 {
+        match locate(&current)? {
+            Loc::Value { span, raw } => {
+                let Some(updated) = strip_flag(&raw) else {
+                    break;
+                };
+                current = splice(&current, span, &quote_vdf(&updated));
+                changed = true;
+            }
+            Loc::MissingOptions { .. } | Loc::MissingApp { .. } => break,
         }
-        Loc::MissingOptions { .. } | Loc::MissingApp { .. } => Ok(None),
     }
+    if changed { Ok(Some(current)) } else { Ok(None) }
 }
 
 fn options_line(prefix: &str, options: &str) -> String {
@@ -611,58 +892,98 @@ fn app_block(prefix: &str, options: &str) -> String {
     )
 }
 
+/// 大小写无关并遍历全部同名重复分支，优先定位已含 -gamestateintegration 或已有 LaunchOptions 的节点
 fn locate(text: &str) -> Result<Loc, String> {
     let doc = parse_document(text)?;
-    let apps = steam_apps(&doc)?;
-    let Some(app) = apps.entries.iter().find(|entry| entry.key == APP_ID) else {
+    let apps_list = collect_steam_apps(&doc)?;
+
+    let mut app_objs: Vec<&Obj> = Vec::new();
+    for apps in &apps_list {
+        for entry in &apps.entries {
+            if entry.key == APP_ID {
+                match &entry.value {
+                    Vals::Obj(obj) => app_objs.push(obj),
+                    Vals::Str { .. } => {
+                        return Err("localconfig.vdf 里 570 的内容不是对象，已取消修改".to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if app_objs.is_empty() {
+        let apps = apps_list[0];
         return Ok(Loc::MissingApp {
             insert_at: apps.open_brace + 1,
             prefix: child_prefix(text, apps.open_brace, apps.close_brace),
         });
-    };
-    let Vals::Obj(app_obj) = &app.value else {
-        return Err("localconfig.vdf 里 570 的内容不是对象，已取消修改".to_string());
-    };
-    let Some(launch) = app_obj
-        .entries
-        .iter()
-        .find(|entry| entry.key == "LaunchOptions")
-    else {
-        return Ok(Loc::MissingOptions {
-            insert_at: app_obj.open_brace + 1,
-            prefix: child_prefix(text, app_obj.open_brace, app_obj.close_brace),
-        });
-    };
-    match &launch.value {
-        Vals::Str { text: raw, span } => Ok(Loc::Value {
-            span: span.clone(),
-            raw: raw.clone(),
-        }),
-        Vals::Obj(_) => Err("localconfig.vdf 里 LaunchOptions 不是字符串，已取消修改".to_string()),
     }
-}
 
-fn steam_apps(doc: &[Entry]) -> Result<&Obj, String> {
-    let apps = nested_obj(doc, "UserLocalConfigStore")
-        .and_then(|obj| nested_obj(&obj.entries, "Software"))
-        .and_then(|obj| nested_obj(&obj.entries, "Valve"))
-        .and_then(|obj| nested_obj(&obj.entries, "Steam"))
-        .and_then(|obj| nested_obj(&obj.entries, "apps"));
-    apps.ok_or_else(|| {
-        "localconfig.vdf 缺少 UserLocalConfigStore/Software/Valve/Steam/apps，已取消修改"
-            .to_string()
+    let mut first_value: Option<(std::ops::Range<usize>, String)> = None;
+    for app_obj in &app_objs {
+        for entry in &app_obj.entries {
+            if !entry.key.eq_ignore_ascii_case("LaunchOptions") {
+                continue;
+            }
+            match &entry.value {
+                Vals::Str { text: raw, span } => {
+                    if has_flag(raw) {
+                        return Ok(Loc::Value {
+                            span: span.clone(),
+                            raw: raw.clone(),
+                        });
+                    }
+                    if first_value.is_none() {
+                        first_value = Some((span.clone(), raw.clone()));
+                    }
+                }
+                Vals::Obj(_) => {
+                    return Err("localconfig.vdf 里 LaunchOptions 不是字符串，已取消修改".to_string());
+                }
+            }
+        }
+    }
+
+    if let Some((span, raw)) = first_value {
+        return Ok(Loc::Value { span, raw });
+    }
+
+    let app_obj = app_objs[0];
+    Ok(Loc::MissingOptions {
+        insert_at: app_obj.open_brace + 1,
+        prefix: child_prefix(text, app_obj.open_brace, app_obj.close_brace),
     })
 }
 
-fn nested_obj<'a>(entries: &'a [Entry], key: &str) -> Option<&'a Obj> {
-    let entry = entries.iter().find(|entry| entry.key == key)?;
-    match &entry.value {
-        Vals::Obj(obj) => Some(obj),
-        Vals::Str { .. } => None,
+fn collect_steam_apps(doc: &[Entry]) -> Result<Vec<&Obj>, String> {
+    let mut current: Vec<&Obj> = nested_objs(doc, "UserLocalConfigStore");
+    for key in ["Software", "Valve", "Steam", "apps"] {
+        let mut next = Vec::new();
+        for obj in current {
+            next.extend(nested_objs(&obj.entries, key));
+        }
+        current = next;
+    }
+    if current.is_empty() {
+        Err("localconfig.vdf 缺少 UserLocalConfigStore/Software/Valve/Steam/apps，已取消修改".to_string())
+    } else {
+        Ok(current)
     }
 }
 
+fn nested_objs<'a>(entries: &'a [Entry], key: &str) -> Vec<&'a Obj> {
+    entries
+        .iter()
+        .filter(|entry| entry.key.eq_ignore_ascii_case(key))
+        .filter_map(|entry| match &entry.value {
+            Vals::Obj(obj) => Some(obj),
+            Vals::Str { .. } => None,
+        })
+        .collect()
+}
+
 fn child_prefix(text: &str, open_brace: usize, close_brace: usize) -> String {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let inside = &text[open_brace + 1..close_brace];
     if let Some(newline) = inside.find('\n') {
         let line = &inside[newline + 1..];
@@ -671,10 +992,10 @@ fn child_prefix(text: &str, open_brace: usize, close_brace: usize) -> String {
             .take_while(|ch| *ch == ' ' || *ch == '\t')
             .count();
         if indent > 0 && line[indent..].starts_with('"') {
-            return format!("\n{}", &line[..indent]);
+            return format!("{eol}{}", &line[..indent]);
         }
     }
-    "\n\t\t\t\t".to_string()
+    format!("{eol}\t\t\t\t")
 }
 
 fn splice(text: &str, span: std::ops::Range<usize>, piece: &str) -> String {
@@ -712,6 +1033,8 @@ enum Vals {
     Obj(Obj),
 }
 
+const MAX_VDF_DEPTH: usize = 64;
+
 fn parse_document(text: &str) -> Result<Vec<Entry>, String> {
     let mut index = 0;
     let mut entries = Vec::new();
@@ -724,16 +1047,16 @@ fn parse_document(text: &str) -> Result<Vec<Entry>, String> {
             return Err(vdf_error(index, "多余的结束括号"));
         }
         let (key, _) = parse_string(text, &mut index)?;
-        let value = parse_value(text, &mut index)?;
+        let value = parse_value(text, &mut index, 0)?;
         entries.push(Entry { key, value });
     }
     Ok(entries)
 }
 
-fn parse_value(text: &str, index: &mut usize) -> Result<Vals, String> {
+fn parse_value(text: &str, index: &mut usize, depth: usize) -> Result<Vals, String> {
     skip(text, index);
     if text[*index..].starts_with('{') {
-        Ok(Vals::Obj(parse_object(text, index)?))
+        Ok(Vals::Obj(parse_object(text, index, depth)?))
     } else if text[*index..].starts_with('"') {
         let (value, span) = parse_string(text, index)?;
         Ok(Vals::Str { text: value, span })
@@ -742,7 +1065,10 @@ fn parse_value(text: &str, index: &mut usize) -> Result<Vals, String> {
     }
 }
 
-fn parse_object(text: &str, index: &mut usize) -> Result<Obj, String> {
+fn parse_object(text: &str, index: &mut usize, depth: usize) -> Result<Obj, String> {
+    if depth >= MAX_VDF_DEPTH {
+        return Err(vdf_error(*index, "VDF 嵌套层级过深"));
+    }
     skip(text, index);
     if !text[*index..].starts_with('{') {
         return Err(vdf_error(*index, "应为对象"));
@@ -765,7 +1091,7 @@ fn parse_object(text: &str, index: &mut usize) -> Result<Obj, String> {
             });
         }
         let (key, _) = parse_string(text, index)?;
-        let value = parse_value(text, index)?;
+        let value = parse_value(text, index, depth + 1)?;
         entries.push(Entry { key, value });
     }
 }
@@ -833,6 +1159,8 @@ fn quote_vdf(value: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
             other => out.push(other),
         }
     }
@@ -862,10 +1190,10 @@ fn library_paths_from_vdf(text: &str) -> Vec<String> {
                 paths.push(text.clone());
             }
             Vals::Obj(child) => {
-                if let Some(path) = entry_str(child, "path") {
-                    if !path.is_empty() {
-                        paths.push(path);
-                    }
+                if let Some(path) = entry_str(child, "path")
+                    && !path.is_empty()
+                {
+                    paths.push(path);
                 }
             }
             _ => {}
@@ -876,7 +1204,9 @@ fn library_paths_from_vdf(text: &str) -> Vec<String> {
 
 fn manifest_installdir(text: &str) -> Option<String> {
     let doc = parse_document(text).ok()?;
-    let root = doc.iter().find(|entry| entry.key == "AppState")?;
+    let root = doc
+        .iter()
+        .find(|entry| entry.key.eq_ignore_ascii_case("AppState"))?;
     let Vals::Obj(obj) = &root.value else {
         return None;
     };
@@ -884,32 +1214,24 @@ fn manifest_installdir(text: &str) -> Option<String> {
     if dir.is_empty() { None } else { Some(dir) }
 }
 
-struct AccountPick {
-    persona: String,
+struct LoginUserRow {
     id: u32,
+    persona: String,
+    most_recent: bool,
+    timestamp: u64,
 }
 
-#[derive(Debug)]
-enum AccountPickError {
-    None,
-    Multi,
-    Read(String),
-}
-
-fn pick_account(text: &str) -> Result<AccountPick, AccountPickError> {
-    let doc = parse_document(text).map_err(AccountPickError::Read)?;
-    let Some(root) = doc.iter().find(|entry| entry.key == "users") else {
-        return Err(AccountPickError::None);
+fn parse_loginusers(text: &str) -> Result<Vec<LoginUserRow>, String> {
+    let doc = parse_document(text)?;
+    let Some(root) = doc
+        .iter()
+        .find(|entry| entry.key.eq_ignore_ascii_case("users"))
+    else {
+        return Ok(Vec::new());
     };
     let Vals::Obj(users) = &root.value else {
-        return Err(AccountPickError::None);
+        return Ok(Vec::new());
     };
-    struct Row {
-        id: u32,
-        persona: String,
-        recent: bool,
-        timestamp: u64,
-    }
     let mut rows = Vec::new();
     for entry in &users.entries {
         let Vals::Obj(obj) = &entry.value else {
@@ -919,44 +1241,18 @@ fn pick_account(text: &str) -> Result<AccountPick, AccountPickError> {
             continue;
         };
         let persona = entry_str(obj, "PersonaName").unwrap_or_default();
-        let recent = entry_str(obj, "MostRecent").as_deref() == Some("1");
+        let most_recent = entry_str(obj, "MostRecent").as_deref() == Some("1");
         let timestamp = entry_str(obj, "Timestamp")
             .and_then(|value| value.parse().ok())
             .unwrap_or(0);
-        rows.push(Row {
+        rows.push(LoginUserRow {
             id,
             persona,
-            recent,
+            most_recent,
             timestamp,
         });
     }
-    if rows.is_empty() {
-        return Err(AccountPickError::None);
-    }
-    let mut recent: Vec<&Row> = rows.iter().filter(|row| row.recent).collect();
-    if recent.len() == 1 {
-        let row = recent.pop().unwrap();
-        return Ok(AccountPick {
-            persona: row.persona.clone(),
-            id: row.id,
-        });
-    }
-    if recent.len() > 1 {
-        recent.sort_by_key(|row| row.timestamp);
-        let row = recent.pop().unwrap();
-        return Ok(AccountPick {
-            persona: row.persona.clone(),
-            id: row.id,
-        });
-    }
-    if rows.len() == 1 {
-        let row = rows.pop().unwrap();
-        return Ok(AccountPick {
-            persona: row.persona,
-            id: row.id,
-        });
-    }
-    Err(AccountPickError::Multi)
+    Ok(rows)
 }
 
 fn entry_str(obj: &Obj, key: &str) -> Option<String> {
@@ -977,7 +1273,9 @@ fn account_id(steam64: &str) -> Option<u32> {
 }
 
 fn has_flag(options: &str) -> bool {
-    tokenize(options).iter().any(|token| is_flag(token))
+    tokenize_spans(options)
+        .iter()
+        .any(|token| is_flag(&token.text))
 }
 
 fn is_flag(token: &str) -> bool {
@@ -993,75 +1291,81 @@ fn append_flag(options: &str) -> String {
     }
 }
 
+/// 仅摘除匹配的 `-gamestateintegration` 参数，原样保留其余启动项的引号、空格与反斜杠。
 fn strip_flag(options: &str) -> Option<String> {
-    let tokens = tokenize(options);
-    if !tokens.iter().any(|token| is_flag(token)) {
+    let tokens = tokenize_spans(options);
+    if !tokens.iter().any(|token| is_flag(&token.text)) {
         return None;
     }
-    let kept: Vec<String> = tokens
-        .into_iter()
-        .filter(|token| !is_flag(token))
-        .map(|token| format_token(&token))
+    let kept: Vec<(usize, &TokenSpan)> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| !is_flag(&token.text))
         .collect();
-    Some(kept.join(" "))
+    if kept.is_empty() {
+        return Some(String::new());
+    }
+    let mut out = String::with_capacity(options.len());
+    for (pos, &(orig_idx, token)) in kept.iter().enumerate() {
+        if pos > 0 {
+            let (prev_orig_idx, prev_token) = kept[pos - 1];
+            if orig_idx == prev_orig_idx + 1 {
+                out.push_str(&options[prev_token.end..token.start]);
+            } else {
+                out.push(' ');
+            }
+        }
+        out.push_str(&options[token.start..token.end]);
+    }
+    Some(out)
 }
 
-fn tokenize(options: &str) -> Vec<String> {
+struct TokenSpan {
+    start: usize,
+    end: usize,
+    text: String,
+}
+
+fn tokenize_spans(options: &str) -> Vec<TokenSpan> {
     let mut tokens = Vec::new();
-    let mut chars = options.chars().peekable();
-    while let Some(&ch) = chars.peek() {
+    let mut iter = options.char_indices().peekable();
+    while let Some(&(start, ch)) = iter.peek() {
         if ch.is_whitespace() {
-            chars.next();
-            continue;
-        }
-        if ch == '"' {
-            chars.next();
-            let mut buf = String::new();
-            while let Some(next) = chars.next() {
-                if next == '\\' {
-                    if let Some(escaped) = chars.next() {
-                        buf.push(escaped);
-                    }
-                } else if next == '"' {
-                    break;
-                } else {
-                    buf.push(next);
-                }
-            }
-            tokens.push(buf);
+            iter.next();
             continue;
         }
         let mut buf = String::new();
-        while let Some(&next) = chars.peek() {
-            if next.is_whitespace() {
+        let mut in_quotes = false;
+        let mut end = start;
+        while let Some(&(idx, c)) = iter.peek() {
+            if !in_quotes && c.is_whitespace() {
                 break;
             }
-            buf.push(next);
-            chars.next();
+            iter.next();
+            end = idx + c.len_utf8();
+            if c == '"' {
+                in_quotes = !in_quotes;
+                continue;
+            }
+            if in_quotes
+                && c == '\\'
+                && let Some(&(next_idx, escaped)) = iter.peek()
+                && (escaped == '"' || escaped == '\\')
+            {
+                iter.next();
+                end = next_idx + escaped.len_utf8();
+                buf.push(escaped);
+                continue;
+            }
+            buf.push(c);
         }
-        tokens.push(buf);
+        tokens.push(TokenSpan {
+            start,
+            end,
+            text: buf,
+        });
     }
     tokens
-}
-
-fn format_token(token: &str) -> String {
-    if token.is_empty()
-        || token
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch == '"' || ch == '\\')
-    {
-        let mut inner = String::new();
-        for ch in token.chars() {
-            match ch {
-                '\\' => inner.push_str("\\\\"),
-                '"' => inner.push_str("\\\""),
-                other => inner.push(other),
-            }
-        }
-        format!("\"{inner}\"")
-    } else {
-        token.to_string()
-    }
 }
 
 #[cfg(windows)]
@@ -1078,6 +1382,7 @@ fn steam_dir_from_registry() -> Option<PathBuf> {
         ),
         (HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
     ];
+    let mut fallback = None;
     for (hive, subkey, value) in candidates {
         let Ok(key) = RegKey::predef(hive).open_subkey(subkey) else {
             continue;
@@ -1086,11 +1391,17 @@ fn steam_dir_from_registry() -> Option<PathBuf> {
             continue;
         };
         let path = PathBuf::from(raw.trim().trim_matches('"'));
-        if path.is_dir() {
+        if !path.is_dir() {
+            continue;
+        }
+        if path.join("steamapps").is_dir() || path.join("config").is_dir() {
             return Some(path);
         }
+        if fallback.is_none() {
+            fallback = Some(path);
+        }
     }
-    None
+    fallback
 }
 
 #[cfg(windows)]
@@ -1245,8 +1556,8 @@ mod tests {
 
     #[test]
     fn embedded_cfg_matches_the_listener() {
-        assert!(GSI_CFG.contains("127.0.0.1:5394"));
-        assert!(GSI_CFG.contains("dota2-tips"));
+        assert!(GSI_CFG.contains(GSI_URI_HOST));
+        assert!(GSI_CFG.contains(GSI_TOKEN));
     }
 
     #[test]
@@ -1259,6 +1570,80 @@ mod tests {
         assert_eq!(launch_value_of(&once, "730").as_deref(), Some("-novid"));
         assert!(edit_launch_text(&once, true).unwrap().is_none());
         assert_eq!(once.matches(LAUNCH_FLAG).count(), 1);
+    }
+
+    #[test]
+    fn lowercase_and_mixed_case_vdf_keys_are_detected_and_editable() {
+        let text = vdf_lines(&[
+            r#""userlocalconfigstore""#,
+            "{",
+            "\t\"software\"",
+            "\t{",
+            "\t\t\"valve\"",
+            "\t\t{",
+            "\t\t\t\"steam\"",
+            "\t\t\t{",
+            "\t\t\t\t\"Apps\"",
+            "\t\t\t\t{",
+            "\t\t\t\t\t\"570\"",
+            "\t\t\t\t\t{",
+            "\t\t\t\t\t\t\"launchoptions\"\t\t\"-novid -gamestateintegration\"",
+            "\t\t\t\t\t}",
+            "\t\t\t\t}",
+            "\t\t\t}",
+            "\t\t}",
+            "\t}",
+            "}",
+        ]);
+        assert!(launch_state(&text).unwrap().flag);
+        assert!(edit_launch_text(&text, true).unwrap().is_none());
+        let removed = edit_launch_text(&text, false).unwrap().unwrap();
+        assert!(!launch_state(&removed).unwrap().flag);
+        assert!(removed.contains("-novid"));
+    }
+
+    #[test]
+    fn duplicate_vdf_sections_still_detect_and_remove_flag() {
+        let text = vdf_lines(&[
+            r#""UserLocalConfigStore""#,
+            "{",
+            "\t\"Software\"",
+            "\t{",
+            "\t\t\"Valve\"",
+            "\t\t{",
+            "\t\t\t\"Steam\"",
+            "\t\t\t{",
+            "\t\t\t\t\"apps\"",
+            "\t\t\t\t{",
+            "\t\t\t\t\t\"570\"",
+            "\t\t\t\t\t{",
+            "\t\t\t\t\t\t\"LastPlayed\"\t\t\"1\"",
+            "\t\t\t\t\t}",
+            "\t\t\t\t}",
+            "\t\t\t}",
+            "\t\t}",
+            "\t}",
+            "\t\"software\"",
+            "\t{",
+            "\t\t\"Valve\"",
+            "\t\t{",
+            "\t\t\t\"Steam\"",
+            "\t\t\t{",
+            "\t\t\t\t\"apps\"",
+            "\t\t\t\t{",
+            "\t\t\t\t\t\"570\"",
+            "\t\t\t\t\t{",
+            "\t\t\t\t\t\t\"LaunchOptions\"\t\t\"-gamestateintegration\"",
+            "\t\t\t\t\t}",
+            "\t\t\t\t}",
+            "\t\t\t}",
+            "\t\t}",
+            "\t}",
+            "}",
+        ]);
+        assert!(launch_state(&text).unwrap().flag);
+        let removed = edit_launch_text(&text, false).unwrap().unwrap();
+        assert!(!launch_state(&removed).unwrap().flag);
     }
 
     #[test]
@@ -1366,80 +1751,149 @@ mod tests {
     }
 
     #[test]
-    fn account_pick_uses_most_recent_then_single_user() {
-        assert_eq!(account_id("76561197960265770"), Some(42));
-        let recent = "\
-\"users\"
+    fn discovers_multiple_accounts_from_loginusers_and_userdata_and_applies_targets() {
+        let root = workspace("multi-account");
+        fs::create_dir_all(root.join("config")).unwrap();
+        let loginusers = "\
+\"Users\"
 {
 \t\"76561197960265770\"
 \t{
-\t\t\"PersonaName\"\t\t\"Older\"
-\t\t\"MostRecent\"\t\t\"1\"
+\t\t\"PersonaName\"\t\t\"Alice\"
 \t\t\"Timestamp\"\t\t\"10\"
 \t}
 \t\"76561197960265800\"
 \t{
-\t\t\"PersonaName\"\t\t\"Newer\"
-\t\t\"MostRecent\"\t\t\"1\"
+\t\t\"PersonaName\"\t\t\"Bob\"
 \t\t\"Timestamp\"\t\t\"20\"
 \t}
 }
 ";
-        let picked = pick_account(recent).unwrap();
-        assert_eq!(picked.persona, "Newer");
-        assert_eq!(picked.id, 72);
-        let single = "\
-\"users\"
-{
-\t\"76561197960265770\"
-\t{
-\t\t\"PersonaName\"\t\t\"Solo\"
-\t}
-}
-";
-        let solo = pick_account(single).unwrap();
-        assert_eq!(solo.id, 42);
-        let multi = "\
-\"users\"
-{
-\t\"76561197960265770\"
-\t{
-\t\t\"PersonaName\"\t\t\"A\"
-\t}
-\t\"76561197960265800\"
-\t{
-\t\t\"PersonaName\"\t\t\"B\"
-\t}
-}
-";
-        assert!(matches!(pick_account(multi), Err(AccountPickError::Multi)));
+        fs::write(root.join("config").join("loginusers.vdf"), loginusers).unwrap();
+
+        // Account 42 (Alice): no flag yet
+        let alice_cfg = root.join("userdata").join("42").join("config").join("localconfig.vdf");
+        fs::create_dir_all(alice_cfg.parent().unwrap()).unwrap();
+        fs::write(&alice_cfg, with_options("-novid")).unwrap();
+
+        // Account 72 (Bob): already has flag
+        let bob_cfg = root.join("userdata").join("72").join("config").join("localconfig.vdf");
+        fs::create_dir_all(bob_cfg.parent().unwrap()).unwrap();
+        fs::write(&bob_cfg, with_options("-gamestateintegration")).unwrap();
+
+        // Account 99: only exists in userdata (removed from loginusers.vdf)
+        let extra_cfg = root.join("userdata").join("99").join("config").join("localconfig.vdf");
+        fs::create_dir_all(extra_cfg.parent().unwrap()).unwrap();
+        fs::write(&extra_cfg, shell()).unwrap();
+
+        let (accounts, notes) = discover_accounts(&root);
+        assert!(notes.is_empty());
+        assert_eq!(accounts.len(), 3);
+        assert_eq!(accounts[0].id, 72);
+        assert!(accounts[0].flag_present);
+        assert_eq!(accounts[1].id, 42);
+        assert!(!accounts[1].flag_present);
+        assert_eq!(accounts[2].id, 99);
+        assert!(accounts[2].persona.is_empty());
+
+        let mut status = SetupStatus::empty();
+        status.steam_found = true;
+        status.accounts = accounts;
+
+        // 默认选择：保存了 42 就选 42，否则按排序选 72
+        assert_eq!(status.pick_default_account_id(Some(42)), Some(42));
+        assert_eq!(status.pick_default_account_id(None), Some(72));
+
+        // 单账号安装 42
+        let res = apply_launch(&status, Some(AccountTarget::Single(42)), true, || false);
+        assert_eq!(res, LaunchOutcome::Added);
+        assert!(launch_state(&fs::read_to_string(&alice_cfg).unwrap()).unwrap().flag);
+        assert!(!launch_state(&fs::read_to_string(&extra_cfg).unwrap()).unwrap().flag);
+
+        // 全部账号安装：42 与 72 刷新后再批量安装，应只新增 99
+        let (accounts, _) = discover_accounts(&root);
+        status.accounts = accounts;
+        let batch = apply_launch(&status, Some(AccountTarget::All), true, || false);
+        assert_eq!(
+            batch,
+            LaunchOutcome::Batch {
+                updated: 1,
+                already: 2,
+                skipped_missing: 0,
+                skipped_steam_running: 0,
+                failed: Vec::new(),
+            }
+        );
+        assert!(launch_state(&fs::read_to_string(&extra_cfg).unwrap()).unwrap().flag);
     }
 
     #[test]
-    fn finds_dota_from_a_library_folder() {
-        let root = workspace("library");
+    fn finds_real_dota_dir_over_stale_empty_library() {
+        let root = workspace("library-priority");
         let steam = root.join("steam");
-        let lib = root.join("library");
-        let dota = lib
+        let stale_lib = root.join("stale_lib");
+        let real_lib = root.join("real_lib");
+
+        // 旧盘符残留空目录（无 dota2.exe）
+        let stale_dota = stale_lib
             .join("steamapps")
             .join("common")
             .join("dota 2 beta")
             .join("game")
             .join("dota");
-        fs::create_dir_all(&dota).unwrap();
-        fs::create_dir_all(steam.join("config")).unwrap();
+        fs::create_dir_all(&stale_dota).unwrap();
         fs::write(
-            lib.join("steamapps").join("appmanifest_570.acf"),
+            stale_lib.join("steamapps").join("appmanifest_570.acf"),
             "\"AppState\"\n{\n\t\"installdir\"\t\t\"dota 2 beta\"\n}\n",
         )
         .unwrap();
+
+        // 真实安装目录（含 dota2.exe）
+        let real_dota = real_lib
+            .join("steamapps")
+            .join("common")
+            .join("dota 2 beta");
+        fs::create_dir_all(real_dota.join("game").join("dota")).unwrap();
+        fs::create_dir_all(real_dota.join("game").join("bin").join("win64")).unwrap();
+        fs::write(real_dota.join("game").join("bin").join("win64").join("dota2.exe"), b"mz").unwrap();
+        fs::write(
+            real_lib.join("steamapps").join("appmanifest_570.acf"),
+            "\"AppState\"\n{\n\t\"installdir\"\t\t\"dota 2 beta\"\n}\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(steam.join("config")).unwrap();
         let listed = format!(
-            "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t{}\n\t}}\n}}\n",
-            quote_vdf(&lib.to_string_lossy())
+            "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t{}\n\t}}\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t{}\n\t}}\n}}\n",
+            quote_vdf(&stale_lib.to_string_lossy()),
+            quote_vdf(&real_lib.to_string_lossy())
         );
         fs::write(steam.join("config").join("libraryfolders.vdf"), listed).unwrap();
+
         let found = find_dota_dir(&steam).unwrap();
-        assert!(found.join("game").join("dota").is_dir());
+        assert_eq!(normalize_dir(&found), normalize_dir(&real_dota));
+    }
+
+    #[test]
+    fn cfg_detects_crlf_equivalence_and_other_compatible_cfg_files() {
+        let root = workspace("cfg-compat");
+        let dota = root.join("dota");
+        let gsi_dir = cfg_dir(&dota);
+        fs::create_dir_all(&gsi_dir).unwrap();
+
+        // 其他文件名但配置了相同端口与 token
+        let custom = gsi_dir.join("gamestate_integration_custom.cfg");
+        fs::write(&custom, GSI_CFG).unwrap();
+        assert_eq!(
+            cfg_presence_in_dota(&dota),
+            CfgPresence::OtherFile("gamestate_integration_custom.cfg".to_string())
+        );
+
+        // 本工具文件使用 CRLF 换行仍视为 Same
+        let crlf = GSI_CFG.replace('\n', "\r\n");
+        fs::write(cfg_path(&dota), crlf).unwrap();
+        assert_eq!(cfg_presence_in_dota(&dota), CfgPresence::Same);
+        assert_eq!(write_cfg(&dota).unwrap(), CfgOutcome::Already);
     }
 
     #[test]
@@ -1519,12 +1973,44 @@ mod tests {
 
     fn launch_value_of(text: &str, app: &str) -> Option<String> {
         let doc = parse_document(text).ok()?;
-        let apps = steam_apps(&doc).ok()?;
-        let app = apps.entries.iter().find(|entry| entry.key == app)?;
-        let Vals::Obj(obj) = &app.value else {
-            return None;
-        };
-        entry_str(obj, "LaunchOptions")
+        let apps = collect_steam_apps(&doc).ok()?;
+        for obj in apps {
+            if let Some(app_entry) = obj.entries.iter().find(|entry| entry.key == app)
+                && let Vals::Obj(app_obj) = &app_entry.value
+                && let Some(val) = entry_str(app_obj, "LaunchOptions")
+            {
+                return Some(val);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn strip_flag_preserves_embedded_quotes_and_windows_paths() {
+        let original = with_options(
+            r#"-con_logfile="a b.log" -gamestateintegration C:\tools\wrap.exe %command%"#,
+        );
+        let removed = edit_launch_text(&original, false).unwrap().unwrap();
+        assert_eq!(
+            launch_value_of(&removed, "570").as_deref(),
+            Some(r#"-con_logfile="a b.log" C:\tools\wrap.exe %command%"#)
+        );
+    }
+
+    #[test]
+    fn compatible_cfg_ignores_comments_and_respects_vdf_depth() {
+        let commented = "// 127.0.0.1:5394 dota2-tips\n\"Other\"\n{\n\t\"uri\"\t\"http://127.0.0.1:9999\"\n}\n";
+        assert!(!looks_like_compatible_cfg(commented));
+        assert!(looks_like_compatible_cfg(GSI_CFG));
+
+        let mut deep = String::new();
+        for _ in 0..80 {
+            deep.push_str("\"a\" { ");
+        }
+        for _ in 0..80 {
+            deep.push_str("} ");
+        }
+        assert!(parse_document(&deep).is_err());
     }
 
     #[cfg(windows)]

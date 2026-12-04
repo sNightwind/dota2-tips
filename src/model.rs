@@ -1,7 +1,8 @@
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
-const STALE: Duration = Duration::from_secs(3);
+/// 必须大于 GSI 配置中的 heartbeat（5 秒），避免短暂静默帧误判为离开对局。
+const STALE: Duration = Duration::from_secs(8);
 /// 暂停时往往只剩心跳。配置里的心跳是 5 秒，短于这个值就会在进度条和「等待对局」之间来回切。
 const PAUSED_STALE: Duration = Duration::from_secs(20);
 const MAX_EXTRAPOLATE: f64 = 0.95;
@@ -66,7 +67,7 @@ pub struct MissingHero {
     pub gone_at: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Live {
     pub seen_payload: bool,
     pub last_live_packet: Option<Instant>,
@@ -75,20 +76,6 @@ pub struct Live {
     pub visible: Vec<String>,
     pub missing: Vec<MissingHero>,
     pub items: Vec<ItemCd>,
-}
-
-impl Default for Live {
-    fn default() -> Self {
-        Self {
-            seen_payload: false,
-            last_live_packet: None,
-            in_match: false,
-            clock: None,
-            visible: Vec::new(),
-            missing: Vec::new(),
-            items: Vec::new(),
-        }
-    }
 }
 
 impl Live {
@@ -333,9 +320,7 @@ fn item_cooldowns(items: &Value, previous: &[ItemCd], was_paused: bool) -> Vec<I
     };
     let mut keys: Vec<&String> = map
         .keys()
-        .filter(|key| {
-            key.starts_with("slot") || key.starts_with("teleport") || key.starts_with("neutral")
-        })
+        .filter(|key| is_active_item_slot(key))
         .collect();
     keys.sort_by_key(|key| (slot_kind(key), slot_index(key)));
     let mut used = vec![false; previous.len()];
@@ -420,6 +405,14 @@ fn follow_item(prev: &ItemCd, reported: f64, max: f64, was_paused: bool) -> Item
 
 fn reports_match(left: f64, right: f64) -> bool {
     (left <= 0.05 && right <= 0.05) || (left - right).abs() <= 0.35
+}
+
+fn is_active_item_slot(key: &str) -> bool {
+    if let Some(rest) = key.strip_prefix("slot") {
+        // Dota 2 物品栏主格为 slot0..=slot5；slot6..=slot8 为背包格，冷却速率与可用性不同
+        return rest.parse::<u32>().is_ok_and(|idx| idx <= 5);
+    }
+    key.starts_with("teleport") || key.starts_with("neutral")
 }
 
 fn slot_kind(key: &str) -> u8 {
@@ -566,8 +559,26 @@ mod tests {
         let marked = live.last_live_packet;
         live.apply(&json!({"provider": {"name": "Dota 2"}}));
         assert_eq!(live.last_live_packet, marked);
+        // 5 秒心跳周期内仍视为在对局中
         live.last_live_packet = Some(Instant::now() - Duration::from_secs(5));
+        assert!(live.showing_match());
+        live.last_live_packet = Some(Instant::now() - Duration::from_secs(9));
         assert!(!live.showing_match());
+    }
+
+    #[test]
+    fn backpack_slots_are_excluded_from_item_cooldowns() {
+        let mut live = Live::default();
+        live.apply(&json!({
+            "map": {"clock_time": 60, "game_state": "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS", "paused": false},
+            "items": {
+                "slot0": {"name": "item_blink", "cooldown": 10, "max_cooldown": 15},
+                "slot6": {"name": "item_refresher", "cooldown": 120, "max_cooldown": 180},
+                "neutral0": {"name": "item_arcane_ring", "cooldown": 20, "max_cooldown": 45}
+            }
+        }));
+        let names: Vec<&str> = live.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["item_blink", "item_arcane_ring"]);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FieldStat {
     pub types: BTreeSet<String>,
     pub example: String,
@@ -29,14 +29,10 @@ impl Catalog {
 
     pub fn write_reports(&self, dir: &Path, latest: &Value) -> io::Result<()> {
         fs::create_dir_all(dir)?;
-        write_atomic(
-            &dir.join("latest.json"),
-            &serde_json::to_vec_pretty(latest).unwrap(),
-        )?;
-        write_atomic(
-            &dir.join("fields.json"),
-            &serde_json::to_vec_pretty(&self.to_json()).unwrap(),
-        )?;
+        let latest_bytes = serde_json::to_vec_pretty(latest).map_err(io::Error::other)?;
+        write_atomic(&dir.join("latest.json"), &latest_bytes)?;
+        let fields_bytes = serde_json::to_vec_pretty(&self.to_json()).map_err(io::Error::other)?;
+        write_atomic(&dir.join("fields.json"), &fields_bytes)?;
         write_atomic(&dir.join("fields.txt"), self.to_text().as_bytes())?;
         Ok(())
     }
@@ -46,7 +42,8 @@ impl Catalog {
         fs::create_dir_all(&samples)?;
         let name = sanitize_state(game_state);
         let path = samples.join(format!("{name}.json"));
-        write_atomic(&path, &serde_json::to_vec_pretty(body).unwrap())?;
+        let bytes = serde_json::to_vec_pretty(body).map_err(io::Error::other)?;
+        write_atomic(&path, &bytes)?;
         Ok(path)
     }
 
@@ -215,21 +212,11 @@ fn sanitize_state(state: &str) -> String {
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, bytes)?;
-    if path.exists() {
-        fs::remove_file(path)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, path)?;
     Ok(())
-}
-
-impl Default for FieldStat {
-    fn default() -> Self {
-        Self {
-            types: BTreeSet::new(),
-            example: String::new(),
-            seen: 0,
-        }
-    }
 }
 
 #[cfg(test)]
