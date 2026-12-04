@@ -354,7 +354,7 @@ pub fn draw_edit_grid(painter: &Painter, screen: Rect, grid_size: f32) {
     painter.line_segment([Pos2::new(screen.min.x, cy), Pos2::new(screen.max.x, cy)], center_stroke);
 }
 
-/// 绘制 HUD 编辑模式组件天蓝色高亮框与顶部标题徽章（对齐参考图 2）
+/// 绘制 HUD 编辑模式组件天蓝色高亮框（选中或悬停时显示顶部标题徽章，避免多框体堆叠遮挡）
 pub fn draw_edit_widget_frame(
     painter: &Painter,
     rect: Rect,
@@ -365,18 +365,20 @@ pub fn draw_edit_widget_frame(
     let fill = if selected {
         EDIT_BOX_FILL_SELECTED
     } else if hovered {
-        rgba(80, 190, 250, 60)
+        rgba(80, 190, 250, 58)
     } else {
         EDIT_BOX_FILL
     };
     let stroke = if selected {
         Stroke::new(2.0, EDIT_BOX_STROKE_SELECTED)
+    } else if hovered {
+        Stroke::new(1.6, Color32::from_rgb(156, 224, 255))
     } else {
-        Stroke::new(1.4, EDIT_BOX_STROKE)
+        Stroke::new(1.2, EDIT_BOX_STROKE)
     };
-    let box_rect = rect.expand(4.0);
-    painter.rect_filled(box_rect, 4.0, fill);
-    painter.rect_stroke(box_rect, 4.0, stroke, StrokeKind::Inside);
+    let box_rect = rect.expand(2.5);
+    painter.rect_filled(box_rect, 3.5, fill);
+    painter.rect_stroke(box_rect, 3.5, stroke, StrokeKind::Inside);
 
     // 四角小抓手方块
     let handle_color = if selected {
@@ -384,7 +386,7 @@ pub fn draw_edit_widget_frame(
     } else {
         EDIT_BOX_STROKE
     };
-    let hs = 4.5;
+    let hs = if selected { 4.5 } else { 3.5 };
     for corner in [
         box_rect.left_top(),
         box_rect.right_top(),
@@ -394,19 +396,23 @@ pub fn draw_edit_widget_frame(
         painter.rect_filled(Rect::from_center_size(corner, Vec2::splat(hs)), 1.0, handle_color);
     }
 
-    // 顶部蓝底标签条
+    if !selected && !hovered {
+        return;
+    }
+
+    // 仅在选中或悬停时绘制顶部高对比标签条
     let tag_h = 18.0;
-    let tag_w = (title.chars().count() as f32 * 10.5 + 16.0).clamp(72.0, box_rect.width().max(110.0));
+    let tag_w = (title.chars().count() as f32 * 10.5 + 16.0).clamp(72.0, box_rect.width().max(116.0));
     let tag_y = if box_rect.min.y >= tag_h + 2.0 {
-        box_rect.min.y - tag_h - 1.0
+        box_rect.min.y - tag_h - 2.0
     } else {
-        box_rect.min.y + 2.0
+        box_rect.max.y + 2.0
     };
     let tag_rect = Rect::from_min_size(Pos2::new(box_rect.min.x, tag_y), Vec2::new(tag_w, tag_h));
     let tag_bg = if selected {
-        rgba(150, 118, 42, 235)
+        rgba(176, 128, 32, 245)
     } else {
-        rgba(28, 86, 134, 225)
+        rgba(30, 88, 152, 240)
     };
     painter.rect_filled(tag_rect, 3.0, tag_bg);
     painter.rect_stroke(tag_rect, 3.0, Stroke::new(1.0, handle_color), StrokeKind::Inside);
@@ -416,7 +422,7 @@ pub fn draw_edit_widget_frame(
         Align2::CENTER_CENTER,
         title,
         FontId::proportional(11.5),
-        TEXT_PRIMARY,
+        Color32::WHITE,
         1.0,
     );
 }

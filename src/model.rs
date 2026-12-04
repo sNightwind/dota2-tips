@@ -32,8 +32,34 @@ struct PendingReport {
     since: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ItemSlot {
+    Slot0,
+    Slot1,
+    Slot2,
+    Slot3,
+    Slot4,
+    Slot5,
+    Teleport,
+    Neutral,
+}
+
+impl ItemSlot {
+    pub const ALL: [ItemSlot; 8] = [
+        ItemSlot::Slot0,
+        ItemSlot::Slot1,
+        ItemSlot::Slot2,
+        ItemSlot::Slot3,
+        ItemSlot::Slot4,
+        ItemSlot::Slot5,
+        ItemSlot::Teleport,
+        ItemSlot::Neutral,
+    ];
+}
+
 #[derive(Debug, Clone)]
 pub struct ItemCd {
+    pub slot: ItemSlot,
     pub name: String,
     pub remaining: f64,
     pub max: f64,
@@ -50,8 +76,15 @@ impl ItemCd {
         }
     }
 
-    fn at(name: String, remaining: f64, max: f64, pending: Option<PendingReport>) -> Self {
+    fn at(
+        slot: ItemSlot,
+        name: String,
+        remaining: f64,
+        max: f64,
+        pending: Option<PendingReport>,
+    ) -> Self {
         Self {
+            slot,
             name,
             remaining: remaining.max(0.0),
             max,
@@ -318,14 +351,14 @@ fn item_cooldowns(items: &Value, previous: &[ItemCd], was_paused: bool) -> Vec<I
     let Some(map) = items.as_object() else {
         return Vec::new();
     };
-    let mut keys: Vec<&String> = map
+    let mut keys: Vec<(&String, ItemSlot)> = map
         .keys()
-        .filter(|key| is_active_item_slot(key))
+        .filter_map(|key| parse_active_item_slot(key).map(|slot| (key, slot)))
         .collect();
-    keys.sort_by_key(|key| (slot_kind(key), slot_index(key)));
+    keys.sort_by_key(|(key, slot)| (*slot, slot_index(key)));
     let mut used = vec![false; previous.len()];
     let mut out = Vec::new();
-    for key in keys {
+    for (key, slot) in keys {
         let Some(item) = map[key].as_object() else {
             continue;
         };
@@ -343,7 +376,13 @@ fn item_cooldowns(items: &Value, previous: &[ItemCd], was_paused: bool) -> Vec<I
         let previous_index = previous
             .iter()
             .enumerate()
-            .position(|(index, prev)| !used[index] && prev.name == name);
+            .position(|(index, prev)| !used[index] && prev.slot == slot && prev.name == name)
+            .or_else(|| {
+                previous
+                    .iter()
+                    .enumerate()
+                    .position(|(index, prev)| !used[index] && prev.name == name)
+            });
         if remaining <= 0.0 && reported_max <= 0.0 {
             let Some(index) = previous_index else {
                 continue;
@@ -353,6 +392,7 @@ fn item_cooldowns(items: &Value, previous: &[ItemCd], was_paused: bool) -> Vec<I
             }
             used[index] = true;
             out.push(follow_item(
+                slot,
                 &previous[index],
                 0.0,
                 previous[index].max,
@@ -369,26 +409,26 @@ fn item_cooldowns(items: &Value, previous: &[ItemCd], was_paused: bool) -> Vec<I
         };
         if let Some(index) = previous_index {
             used[index] = true;
-            out.push(follow_item(&previous[index], remaining, max, was_paused));
+            out.push(follow_item(slot, &previous[index], remaining, max, was_paused));
             continue;
         }
-        out.push(ItemCd::at(name.to_string(), remaining, max, None));
+        out.push(ItemCd::at(slot, name.to_string(), remaining, max, None));
     }
     out
 }
 
 /// 和本地倒计时一致就沿用；从就绪进入冷却立刻采纳。魔瓶那种一跳而过的 0 先按住。
-fn follow_item(prev: &ItemCd, reported: f64, max: f64, was_paused: bool) -> ItemCd {
+fn follow_item(slot: ItemSlot, prev: &ItemCd, reported: f64, max: f64, was_paused: bool) -> ItemCd {
     let predicted = prev.remaining_now(was_paused);
     let name = prev.name.clone();
     if reported > 0.4 && predicted <= 0.4 {
-        return ItemCd::at(name, reported, max, None);
+        return ItemCd::at(slot, name, reported, max, None);
     }
     if reported <= 0.05 && predicted <= 0.5 {
-        return ItemCd::at(name, 0.0, max, None);
+        return ItemCd::at(slot, name, 0.0, max, None);
     }
     if item_sample_is_repeat(predicted, reported) {
-        return ItemCd::at(name, predicted, max, None);
+        return ItemCd::at(slot, name, predicted, max, None);
     }
     let pending = match &prev.pending {
         Some(pending) if reports_match(pending.reported, reported) => pending.clone(),
@@ -398,31 +438,35 @@ fn follow_item(prev: &ItemCd, reported: f64, max: f64, was_paused: bool) -> Item
         },
     };
     if pending.since.elapsed() >= ITEM_GLITCH_HOLD {
-        return ItemCd::at(name, reported, max, None);
+        return ItemCd::at(slot, name, reported, max, None);
     }
-    ItemCd::at(name, predicted, max.max(prev.max), Some(pending))
+    ItemCd::at(slot, name, predicted, max.max(prev.max), Some(pending))
 }
 
 fn reports_match(left: f64, right: f64) -> bool {
     (left <= 0.05 && right <= 0.05) || (left - right).abs() <= 0.35
 }
 
-fn is_active_item_slot(key: &str) -> bool {
+pub fn parse_active_item_slot(key: &str) -> Option<ItemSlot> {
     if let Some(rest) = key.strip_prefix("slot") {
         // Dota 2 物品栏主格为 slot0..=slot5；slot6..=slot8 为背包格，冷却速率与可用性不同
-        return rest.parse::<u32>().is_ok_and(|idx| idx <= 5);
+        return match rest.parse::<u32>().ok()? {
+            0 => Some(ItemSlot::Slot0),
+            1 => Some(ItemSlot::Slot1),
+            2 => Some(ItemSlot::Slot2),
+            3 => Some(ItemSlot::Slot3),
+            4 => Some(ItemSlot::Slot4),
+            5 => Some(ItemSlot::Slot5),
+            _ => None,
+        };
     }
-    key.starts_with("teleport") || key.starts_with("neutral")
-}
-
-fn slot_kind(key: &str) -> u8 {
-    if key.starts_with("slot") {
-        0
-    } else if key.starts_with("teleport") {
-        1
-    } else {
-        2
+    if key.starts_with("teleport") {
+        return Some(ItemSlot::Teleport);
     }
+    if key.starts_with("neutral") {
+        return Some(ItemSlot::Neutral);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -578,7 +622,9 @@ mod tests {
             }
         }));
         let names: Vec<&str> = live.items.iter().map(|i| i.name.as_str()).collect();
+        let slots: Vec<ItemSlot> = live.items.iter().map(|i| i.slot).collect();
         assert_eq!(names, vec!["item_blink", "item_arcane_ring"]);
+        assert_eq!(slots, vec![ItemSlot::Slot0, ItemSlot::Neutral]);
     }
 
     #[test]

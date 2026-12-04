@@ -1,10 +1,10 @@
-use crate::config::{BarCfg, Config};
+use crate::config::Config;
 use crate::dota_setup::{
     self, AccountTarget, ActionReport, CfgOutcome, CfgPresence, LaunchOutcome, Note, SetupStatus,
     SteamAccount,
 };
-use crate::ui::theme::*;
-use eframe::egui::{self, Color32, Pos2, Rect, RichText};
+use crate::ui::theme::{self, PanelPalette, UiTheme};
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke};
 use std::sync::mpsc;
 
 enum SetupJob {
@@ -149,26 +149,27 @@ impl SettingsPanel {
         save_error: Option<&str>,
     ) -> SettingsAction {
         let en = config.language_is_en();
+        let palette = theme::palette(UiTheme::from_config(&config.theme));
         let mut action = SettingsAction::None;
         let default_pos = Pos2::new(
-            (screen.center().x - 220.0).max(20.0),
-            (screen.center().y - 250.0).max(40.0),
+            (screen.center().x - 225.0).max(20.0),
+            (screen.center().y - 255.0).max(40.0),
         );
 
         egui::Window::new(
             RichText::new(tr(en, "dota2-tips 设置", "dota2-tips Settings"))
-                .color(TEXT_GOLD)
+                .color(palette.title_text)
                 .strong(),
         )
         .id(egui::Id::new("wow-settings-window"))
         .default_pos(default_pos)
-        .default_width(450.0)
+        .default_width(460.0)
         .resizable(false)
         .collapsible(false)
-        .frame(wow_window_frame())
+        .frame(theme::panel_window_frame(palette))
         .show(ctx, |ui| {
-            ui.set_min_width(426.0);
-            self.tab_bar(ui, en);
+            ui.set_min_width(436.0);
+            self.tab_bar(ui, palette, en);
             ui.add_space(6.0);
 
             let max_h = (screen.height() * 0.65).clamp(260.0, 560.0);
@@ -180,11 +181,11 @@ impl SettingsPanel {
                 .max_height(max_h)
                 .show(ui, |ui| match tab {
                     SettingsTab::Install => {
-                        changed |= self.install_page(ui, config, gsi_seen, listen_error)
+                        changed |= self.install_page(ui, config, palette, gsi_seen, listen_error)
                     }
-                    SettingsTab::Timing => changed |= self.timing_page(ui, config),
-                    SettingsTab::Cooldown => changed |= self.cooldown_page(ui, config),
-                    SettingsTab::Minimap => changed |= self.minimap_page(ui, config),
+                    SettingsTab::Timing => changed |= self.timing_page(ui, config, palette),
+                    SettingsTab::Cooldown => changed |= self.cooldown_page(ui, config, palette),
+                    SettingsTab::Minimap => changed |= self.minimap_page(ui, config, palette),
                 });
 
             if changed {
@@ -193,7 +194,7 @@ impl SettingsPanel {
 
             if let Some(error) = save_error {
                 ui.add_space(6.0);
-                ui.label(RichText::new(error).color(COLOR_ERROR));
+                ui.label(RichText::new(error).color(palette.status_error));
             }
 
             ui.add_space(8.0);
@@ -218,7 +219,7 @@ impl SettingsPanel {
         action
     }
 
-    fn tab_bar(&mut self, ui: &mut egui::Ui, en: bool) {
+    fn tab_bar(&mut self, ui: &mut egui::Ui, palette: &PanelPalette, en: bool) {
         let tabs = [
             (SettingsTab::Install, tr(en, "安装", "Install")),
             (SettingsTab::Timing, tr(en, "计时", "Timers")),
@@ -226,21 +227,36 @@ impl SettingsPanel {
             (SettingsTab::Minimap, tr(en, "小地图", "Minimap")),
         ];
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
             let gap = ui.spacing().item_spacing.x;
             let width = ((ui.available_width() - gap * (tabs.len() - 1) as f32 - 2.0)
                 / tabs.len() as f32)
                 .max(64.0);
             for (tab, label) in tabs {
                 let selected = self.tab == tab;
-                let response = ui
-                    .allocate_ui_with_layout(
-                        egui::vec2(width, 26.0),
-                        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                        |ui| ui.selectable_label(selected, label),
+                let (bg, border, fg) = if selected {
+                    (
+                        palette.selected_bg,
+                        palette.selected_border,
+                        palette.selected_text,
                     )
-                    .inner;
-                if response.clicked() {
+                } else {
+                    (
+                        palette.widget_bg,
+                        palette.widget_border,
+                        palette.text_primary,
+                    )
+                };
+                let text = if selected {
+                    RichText::new(label).color(fg).strong()
+                } else {
+                    RichText::new(label).color(fg)
+                };
+                let btn = egui::Button::new(text)
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0, border))
+                    .min_size(egui::vec2(width, 28.0));
+                if ui.add(btn).clicked() {
                     self.tab = tab;
                 }
             }
@@ -251,19 +267,51 @@ impl SettingsPanel {
         &mut self,
         ui: &mut egui::Ui,
         config: &mut Config,
+        palette: &PanelPalette,
         gsi_seen: bool,
         listen_error: Option<&str>,
     ) -> bool {
         let mut changed = false;
         let en = config.language_is_en();
-        changed |= self.dota_setup_section(ui, config, gsi_seen, listen_error, en);
+        changed |= self.dota_setup_section(ui, config, palette, gsi_seen, listen_error, en);
 
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(6.0);
 
+        ui.label(
+            RichText::new(tr(en, "界面外观", "Appearance"))
+                .color(palette.section_text)
+                .strong(),
+        );
+        ui.add_space(2.0);
+
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tr(en, "界面语言", "Language")).color(TEXT_MUTED));
+            ui.label(RichText::new(tr(en, "主题颜色", "Theme")).color(palette.text_muted));
+            if ui
+                .selectable_label(
+                    !config.theme_is_light(),
+                    tr(en, "深色 (Dark)", "Dark"),
+                )
+                .clicked()
+            {
+                config.theme = "dark".to_string();
+                changed = true;
+            }
+            if ui
+                .selectable_label(
+                    config.theme_is_light(),
+                    tr(en, "浅色 (Light)", "Light"),
+                )
+                .clicked()
+            {
+                config.theme = "light".to_string();
+                changed = true;
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr(en, "界面语言", "Language")).color(palette.text_muted));
             if ui
                 .selectable_label(config.language == "zh", "中文")
                 .clicked()
@@ -286,7 +334,7 @@ impl SettingsPanel {
                 "提示：请将 Dota 2 视频设置设为「无边框窗口」，以获得流畅的透明 HUD 覆盖体验。",
                 "Tip: Set Dota 2 display mode to Borderless Window for smooth transparent HUD overlay.",
             ))
-            .color(TEXT_MUTED)
+            .color(palette.text_muted)
             .size(12.0),
         );
         changed
@@ -296,6 +344,7 @@ impl SettingsPanel {
         &mut self,
         ui: &mut egui::Ui,
         config: &mut Config,
+        palette: &PanelPalette,
         gsi_seen: bool,
         listen_error: Option<&str>,
         en: bool,
@@ -303,7 +352,7 @@ impl SettingsPanel {
         let mut config_changed = false;
         ui.label(
             RichText::new(tr(en, "Dota 接入", "Dota setup"))
-                .color(TEXT_GOLD)
+                .color(palette.section_text)
                 .strong(),
         );
 
@@ -317,7 +366,7 @@ impl SettingsPanel {
                         "Local GSI listener failed (another instance or port conflict): "
                     )
                 ))
-                .color(COLOR_ERROR)
+                .color(palette.status_error)
                 .size(12.0),
             );
         } else if gsi_seen {
@@ -327,7 +376,7 @@ impl SettingsPanel {
                     "实时连接：已收到 Dota 2 GSI 数据（接入已生效）",
                     "Live GSI: receiving Dota 2 packets (active)",
                 ))
-                .color(COLOR_READY)
+                .color(palette.status_ok)
                 .size(12.0),
             );
         }
@@ -335,7 +384,7 @@ impl SettingsPanel {
         if self.setup_status.is_none() {
             ui.label(
                 RichText::new(tr(en, "正在检查本机 Dota 与 Steam…", "Checking Dota and Steam…"))
-                    .color(TEXT_MUTED)
+                    .color(palette.text_muted)
                     .size(12.0),
             );
         }
@@ -346,9 +395,9 @@ impl SettingsPanel {
                 Some(path) => format!("{}{}", tr(en, "Dota：", "Dota: "), path.display()),
                 None => tr(en, "Dota：未找到", "Dota: not found").to_string(),
             };
-            ui.label(RichText::new(dota).color(TEXT_MUTED).size(12.0));
+            ui.label(RichText::new(dota).color(palette.text_muted).size(12.0));
 
-            let (cfg_color, cfg_text) = cfg_line(&status.cfg, en);
+            let (cfg_color, cfg_text) = cfg_line(&status.cfg, palette, en);
             ui.label(RichText::new(cfg_text).color(cfg_color).size(12.0));
             if let Some(cfg_file) = &status.cfg_file {
                 ui.label(
@@ -357,7 +406,7 @@ impl SettingsPanel {
                         tr(en, "配置路径：", "Cfg path: "),
                         cfg_file.display()
                     ))
-                    .color(TEXT_MUTED)
+                    .color(palette.text_muted)
                     .size(11.0),
                 );
             }
@@ -368,7 +417,7 @@ impl SettingsPanel {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(tr(en, "安装账号：", "Steam account:"))
-                            .color(TEXT_PRIMARY)
+                            .color(palette.text_primary)
                             .size(12.5),
                     );
                     let selected_label = target_summary(status, next_target, en);
@@ -409,7 +458,7 @@ impl SettingsPanel {
                 });
             }
 
-            let (launch_color, launch_text) = launch_line(status, next_target, en);
+            let (launch_color, launch_text) = launch_line(status, next_target, palette, en);
             ui.label(RichText::new(launch_text).color(launch_color).size(12.0));
 
             // 显示选中账号对应的 localconfig.vdf 路径便于多机排查
@@ -423,12 +472,12 @@ impl SettingsPanel {
                             tr(en, "启动项文件：", "Launch file: "),
                             path.display()
                         ))
-                        .color(TEXT_MUTED)
+                        .color(palette.text_muted)
                         .size(11.0),
                     );
                 }
                 if let Some(err) = &acc.error {
-                    ui.label(RichText::new(err).color(COLOR_ERROR).size(12.0));
+                    ui.label(RichText::new(err).color(palette.status_error).size(12.0));
                 }
             }
 
@@ -439,12 +488,12 @@ impl SettingsPanel {
                         "Steam 正在运行。可以写入配置文件；启动项要等完全退出 Steam（含托盘）后再点。",
                         "Steam is running. The cfg can be written; exit Steam completely, including the tray icon, before launch options can change.",
                     ))
-                    .color(COLOR_STACK_WINDOW)
+                    .color(palette.status_warn)
                     .size(12.0),
                 );
             }
             for note in &status.notes {
-                let (color, text) = note_line(note, en);
+                let (color, text) = note_line(note, palette, en);
                 ui.label(RichText::new(text).color(color).size(12.0));
             }
         }
@@ -457,7 +506,7 @@ impl SettingsPanel {
                 "安装后请重新打开 Steam，并完全退出后重启 Dota。卸载只移除本工具的配置和启动参数。",
                 "After installing, start Steam again and fully restart Dota. Remove setup only deletes this tool's cfg and launch option.",
             ))
-            .color(TEXT_MUTED)
+            .color(palette.text_muted)
             .size(12.0),
         );
 
@@ -496,12 +545,12 @@ impl SettingsPanel {
         if self.setup_busy {
             ui.label(
                 RichText::new(tr(en, "正在处理…", "Working…"))
-                    .color(TEXT_MUTED)
+                    .color(palette.text_muted)
                     .size(12.0),
             );
         }
         if let Some(report) = &self.setup_notice {
-            let (color, text) = describe_setup(report, en);
+            let (color, text) = describe_setup(report, palette, en);
             ui.label(RichText::new(text).color(color).size(12.0));
         }
         if let Some(job) = job {
@@ -510,44 +559,30 @@ impl SettingsPanel {
         config_changed
     }
 
-    fn timing_page(&mut self, ui: &mut egui::Ui, config: &mut Config) -> bool {
+    fn timing_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        palette: &PanelPalette,
+    ) -> bool {
         let mut changed = false;
         let en = config.language_is_en();
 
-        egui::Grid::new("timing-toggles")
-            .num_columns(2)
-            .spacing([16.0, 4.0])
-            .show(ui, |ui| {
-                changed |= bar_toggle(ui, tr(en, "野怪", "Camps"), &mut config.bars.camp);
-                changed |= bar_toggle(ui, tr(en, "拉野", "Stack"), &mut config.bars.stack);
-                ui.end_row();
-                changed |= bar_toggle(
-                    ui,
-                    tr(en, "野区赏金", "Jungle bounty"),
-                    &mut config.bars.bounty,
-                );
-                changed |= bar_toggle(
-                    ui,
-                    tr(en, "中路圣水", "River water"),
-                    &mut config.bars.water,
-                );
-                ui.end_row();
-                changed |= bar_toggle(ui, tr(en, "中路神符", "Power rune"), &mut config.bars.power);
-                changed |= bar_toggle(ui, tr(en, "莲花池", "Lotus pool"), &mut config.bars.lotus);
-                ui.end_row();
-                changed |= bar_toggle(
-                    ui,
-                    tr(en, "智慧神龛", "Wisdom shrine"),
-                    &mut config.bars.wisdom,
-                );
-                ui.end_row();
-            });
+        ui.label(
+            RichText::new(tr(
+                en,
+                "全部 7 项地图计时已默认启用；各计时条的显示/隐藏、位置以及「计时条 / 倒计时方格」形态请在「HUD 编辑模式」中单独控制。",
+                "All 7 map timers are active by default. Control each timer's visibility, position, and Bar/Tile style in HUD Edit Mode.",
+            ))
+            .color(palette.text_muted)
+            .size(12.0),
+        );
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(tr(en, "预警阈值（剩余低于）", "Alert threshold under"))
-                    .color(TEXT_PRIMARY),
+                    .color(palette.text_primary),
             );
             let suffix = tr(en, " 秒触发红/金预警", " s");
             if ui
@@ -564,10 +599,10 @@ impl SettingsPanel {
         ui.label(
             RichText::new(tr(
                 en,
-                "低于该秒数时计时条变预警色并弹出「关键预警强调」条。道具冷却保持蓝色。0 表示关闭。",
-                "Triggers urgent bar color and Critical Alerts popup under this threshold. Item cooldowns stay blue. 0 disables.",
+                "低于该秒数时计时变预警色并弹出「关键预警强调」。0 表示关闭预警。",
+                "Triggers urgent color and Critical Alerts under this threshold. 0 disables.",
             ))
-            .color(TEXT_MUTED)
+            .color(palette.text_muted)
             .size(12.0),
         );
         ui.label(
@@ -576,14 +611,15 @@ impl SettingsPanel {
                 "7.42：野区赏金每 4 分钟。中路 2:00 和 4:00 两侧圣水，6:00 起每 2 分钟一枚神符。莲花池 3:00 起每 3 分钟，智慧神龛 7:00 起每 7 分钟。",
                 "7.42: jungle bounty every 4 min. River water at 2:00 and 4:00. Power rune every 2 min from 6:00. Lotus every 3 min from 3:00. Wisdom every 7 min from 7:00.",
             ))
-            .color(TEXT_MUTED)
+            .color(palette.text_muted)
             .size(12.0),
         );
 
         ui.add_space(8.0);
         ui.label(
             RichText::new(tr(en, "刷新周期（秒）", "Cycles (seconds)"))
-                .color(TEXT_GOLD)
+                .color(palette.section_text)
+                .strong()
                 .size(12.0),
         );
         egui::Grid::new("timing-rules-grid")
@@ -592,71 +628,85 @@ impl SettingsPanel {
             .show(ui, |ui| {
                 changed |= rule_row(
                     ui,
+                    palette,
                     tr(en, "野怪首次", "Camp first"),
                     &mut config.rules.camp_first_sec,
                 );
                 changed |= rule_row(
                     ui,
+                    palette,
                     tr(en, "野怪间隔", "Camp every"),
                     &mut config.rules.camp_interval_sec,
                 );
                 changed |= rule_row(
                     ui,
+                    palette,
                     tr(en, "拉野左边界", "Stack from"),
                     &mut config.rules.stack_left_sec,
                 );
                 changed |= rule_row(
                     ui,
+                    palette,
                     tr(en, "拉野右边界", "Stack to"),
                     &mut config.rules.stack_right_sec,
                 );
                 changed |= rule_row(
                     ui,
+                    palette,
                     tr(en, "赏金首次", "Bounty first"),
                     &mut config.rules.bounty_first_sec,
                 );
                 changed |= rule_row(
                     ui,
+                    palette,
                     tr(en, "赏金间隔", "Bounty every"),
                     &mut config.rules.bounty_interval_sec,
                 );
                 changed |= rule_row(
                     ui,
+                    palette,
                     tr(en, "圣水第一次", "Water first"),
                     &mut config.rules.water_first_sec,
                 );
                 changed |= rule_row(
                     ui,
+                    palette,
                     tr(en, "圣水第二次", "Water second"),
                     &mut config.rules.water_second_sec,
                 );
                 changed |= rule_row(
                     ui,
+                    palette,
                     tr(en, "神符首次", "Power first"),
                     &mut config.rules.power_first_sec,
                 );
                 changed |= rule_row(
                     ui,
+                    palette,
                     tr(en, "神符间隔", "Power every"),
                     &mut config.rules.power_interval_sec,
                 );
                 changed |= rule_row(
                     ui,
+                    palette,
                     tr(en, "莲花首次", "Lotus first"),
                     &mut config.rules.lotus_first_sec,
                 );
                 changed |= rule_row(
                     ui,
+                    palette,
                     tr(en, "莲花间隔", "Lotus every"),
                     &mut config.rules.lotus_interval_sec,
                 );
                 changed |= rule_row(
                     ui,
+                    palette,
                     tr(en, "神龛首次", "Shrine first"),
                     &mut config.rules.wisdom_first_sec,
                 );
                 changed |= rule_row(
                     ui,
+                    palette,
                     tr(en, "神龛间隔", "Shrine every"),
                     &mut config.rules.wisdom_interval_sec,
                 );
@@ -664,32 +714,51 @@ impl SettingsPanel {
         changed
     }
 
-    fn cooldown_page(&mut self, ui: &mut egui::Ui, config: &mut Config) -> bool {
-        let mut changed = false;
+    fn cooldown_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        palette: &PanelPalette,
+    ) -> bool {
         let en = config.language_is_en();
-        changed |= bar_toggle(
-            ui,
-            tr(en, "启用道具冷却监控", "Enable item cooldown tracking"),
-            &mut config.bars.items,
+        ui.label(
+            RichText::new(tr(en, "道具冷却监控已默认启用", "Item cooldown tracking is always active"))
+                .color(palette.section_text)
+                .strong(),
         );
         ui.add_space(4.0);
         ui.label(
             RichText::new(tr(
                 en,
-                "显示道具冷却与就绪状态。可在「HUD 编辑模式」中切换为 WeakAuras 紧凑方格或横向进度条。",
-                "Tracks item cooldowns and ready states. Switch between Aura Tiles and Timer Bars in HUD Edit Mode.",
+                "自动监控物品栏 1~6、回城卷轴（TP）与中立装备共 8 个独立槽位的冷却与就绪状态。",
+                "Automatically tracks cooldown and ready state across item slots 1-6, TP Scroll, and Neutral Item (8 independent slots).",
             ))
-            .color(TEXT_MUTED)
+            .color(palette.text_primary)
+            .size(12.5),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tr(
+                en,
+                "如需隐藏特定槽位、调整摆放位置，或将单个槽位切换为「计时条 / 倒计时方格」，请点击下方「打开 HUD 编辑模式」。",
+                "To show/hide individual slots, reposition them, or switch between Timer Bar and Countdown Tile, open HUD Edit Mode below.",
+            ))
+            .color(palette.text_muted)
             .size(12.0),
         );
-        changed
+        false
     }
 
-    fn minimap_page(&mut self, ui: &mut egui::Ui, config: &mut Config) -> bool {
+    fn minimap_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        palette: &PanelPalette,
+    ) -> bool {
         let mut changed = false;
         let en = config.language_is_en();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tr(en, "英雄名格式", "Hero name")).color(TEXT_MUTED));
+            ui.label(RichText::new(tr(en, "英雄名格式", "Hero name")).color(palette.text_muted));
             if ui
                 .selectable_label(
                     !config.hero_name_is_short() && !config.hero_name_is_both(),
@@ -724,7 +793,7 @@ impl SettingsPanel {
                 "全名+简称示例：幻影刺客PA",
                 "Full+short example: Phantom AssassinPA",
             ))
-            .color(TEXT_MUTED)
+            .color(palette.text_muted)
             .size(12.0),
         );
         ui.add_space(6.0);
@@ -743,7 +812,9 @@ impl SettingsPanel {
             }
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tr(en, "消失超过", "Missing after")).color(TEXT_PRIMARY));
+            ui.label(
+                RichText::new(tr(en, "消失超过", "Missing after")).color(palette.text_primary),
+            );
             let suffix = tr(en, " 秒开始警戒", " s");
             if ui
                 .add(
@@ -797,12 +868,8 @@ fn target_summary(status: &SetupStatus, target: Option<AccountTarget>, en: bool)
     }
 }
 
-fn bar_toggle(ui: &mut egui::Ui, title: &str, bar: &mut BarCfg) -> bool {
-    ui.checkbox(&mut bar.enabled, title).changed()
-}
-
-fn rule_row(ui: &mut egui::Ui, title: &str, value: &mut u32) -> bool {
-    ui.label(RichText::new(title).color(TEXT_PRIMARY));
+fn rule_row(ui: &mut egui::Ui, palette: &PanelPalette, title: &str, value: &mut u32) -> bool {
+    ui.label(RichText::new(title).color(palette.text_primary));
     let changed = ui
         .add(egui::DragValue::new(value).range(0u32..=7200).suffix(" s"))
         .changed();
@@ -814,14 +881,14 @@ fn tr(en: bool, zh: &'static str, english: &'static str) -> &'static str {
     if en { english } else { zh }
 }
 
-fn cfg_line(cfg: &CfgPresence, en: bool) -> (Color32, String) {
+fn cfg_line(cfg: &CfgPresence, palette: &PanelPalette, en: bool) -> (Color32, String) {
     match cfg {
         CfgPresence::Same => (
-            COLOR_READY,
+            palette.status_ok,
             tr(en, "配置：已安装", "Config: installed").to_string(),
         ),
         CfgPresence::OtherFile(name) => (
-            COLOR_READY,
+            palette.status_ok,
             if en {
                 format!("Config: compatible GSI file detected ({name})")
             } else {
@@ -829,11 +896,11 @@ fn cfg_line(cfg: &CfgPresence, en: bool) -> (Color32, String) {
             },
         ),
         CfgPresence::Absent => (
-            TEXT_MUTED,
+            palette.text_muted,
             tr(en, "配置：未安装", "Config: not installed").to_string(),
         ),
         CfgPresence::Different => (
-            COLOR_STACK_WINDOW,
+            palette.status_warn,
             tr(
                 en,
                 "配置：文件在，但内容和当前版本不一致（可点「安装配置」更新）",
@@ -842,7 +909,7 @@ fn cfg_line(cfg: &CfgPresence, en: bool) -> (Color32, String) {
             .to_string(),
         ),
         CfgPresence::Unreadable(err) => (
-            COLOR_ERROR,
+            palette.status_error,
             if en {
                 format!("Config: unreadable ({err})")
             } else {
@@ -850,13 +917,18 @@ fn cfg_line(cfg: &CfgPresence, en: bool) -> (Color32, String) {
             },
         ),
         CfgPresence::Unknown => (
-            TEXT_MUTED,
+            palette.text_muted,
             tr(en, "配置：未检查", "Config: not checked").to_string(),
         ),
     }
 }
 
-fn launch_line(status: &SetupStatus, target: Option<AccountTarget>, en: bool) -> (Color32, String) {
+fn launch_line(
+    status: &SetupStatus,
+    target: Option<AccountTarget>,
+    palette: &PanelPalette,
+    en: bool,
+) -> (Color32, String) {
     match target {
         Some(AccountTarget::All) => {
             let total = status.accounts.len();
@@ -866,11 +938,11 @@ fn launch_line(status: &SetupStatus, target: Option<AccountTarget>, en: bool) ->
                 .filter(|acc| acc.launch_readable && acc.flag_present)
                 .count();
             let color = if total > 0 && enabled == total {
-                COLOR_READY
+                palette.status_ok
             } else if enabled > 0 {
-                COLOR_STACK_WINDOW
+                palette.status_warn
             } else {
-                TEXT_MUTED
+                palette.text_muted
             };
             let text = if en {
                 format!(
@@ -886,14 +958,14 @@ fn launch_line(status: &SetupStatus, target: Option<AccountTarget>, en: bool) ->
         Some(AccountTarget::Single(id)) => {
             let Some(acc) = status.account_by_id(id) else {
                 return (
-                    TEXT_MUTED,
+                    palette.text_muted,
                     tr(en, "启动项：未选择账号", "Launch options: no account selected")
                         .to_string(),
                 );
             };
             if acc.localconfig.is_none() {
                 return (
-                    COLOR_STACK_WINDOW,
+                    palette.status_warn,
                     tr(
                         en,
                         "启动项：未找到该账号的 localconfig.vdf",
@@ -904,13 +976,13 @@ fn launch_line(status: &SetupStatus, target: Option<AccountTarget>, en: bool) ->
             }
             if !acc.launch_readable {
                 return (
-                    COLOR_ERROR,
+                    palette.status_error,
                     tr(en, "启动项：未能读取", "Launch options: unavailable").to_string(),
                 );
             }
             if acc.flag_present {
                 (
-                    COLOR_READY,
+                    palette.status_ok,
                     tr(
                         en,
                         "启动项：已包含 -gamestateintegration",
@@ -920,7 +992,7 @@ fn launch_line(status: &SetupStatus, target: Option<AccountTarget>, en: bool) ->
                 )
             } else {
                 (
-                    TEXT_MUTED,
+                    palette.text_muted,
                     tr(
                         en,
                         "启动项：未包含 -gamestateintegration",
@@ -931,16 +1003,16 @@ fn launch_line(status: &SetupStatus, target: Option<AccountTarget>, en: bool) ->
             }
         }
         None => (
-            TEXT_MUTED,
+            palette.text_muted,
             tr(en, "启动项：未找到可用账号", "Launch options: no account found").to_string(),
         ),
     }
 }
 
-fn note_line(note: &Note, en: bool) -> (Color32, String) {
+fn note_line(note: &Note, palette: &PanelPalette, en: bool) -> (Color32, String) {
     match note {
         Note::WindowsOnly => (
-            TEXT_MUTED,
+            palette.text_muted,
             tr(
                 en,
                 "仅支持 Windows 自动安装。",
@@ -949,7 +1021,7 @@ fn note_line(note: &Note, en: bool) -> (Color32, String) {
             .to_string(),
         ),
         Note::SteamNotFound => (
-            TEXT_MUTED,
+            palette.text_muted,
             tr(
                 en,
                 "未找到 Steam。请确认已安装 Steam，或按说明手动复制配置。",
@@ -958,7 +1030,7 @@ fn note_line(note: &Note, en: bool) -> (Color32, String) {
             .to_string(),
         ),
         Note::DotaNotFound => (
-            TEXT_MUTED,
+            palette.text_muted,
             tr(
                 en,
                 "未在 Steam 库中找到已安装的 Dota 2。",
@@ -967,22 +1039,22 @@ fn note_line(note: &Note, en: bool) -> (Color32, String) {
             .to_string(),
         ),
         Note::NoAccount => (
-            TEXT_MUTED,
+            palette.text_muted,
             tr(en, "未找到 Steam 登录账号。", "No Steam account was found.").to_string(),
         ),
-        Note::Error(message) => (COLOR_ERROR, message.clone()),
+        Note::Error(message) => (palette.status_error, message.clone()),
     }
 }
 
-fn describe_setup(report: &ActionReport, en: bool) -> (Color32, String) {
+fn describe_setup(report: &ActionReport, palette: &PanelPalette, en: bool) -> (Color32, String) {
     if report.install {
-        describe_install(report, en)
+        describe_install(report, palette, en)
     } else {
-        describe_uninstall(report, en)
+        describe_uninstall(report, palette, en)
     }
 }
 
-fn describe_install(report: &ActionReport, en: bool) -> (Color32, String) {
+fn describe_install(report: &ActionReport, palette: &PanelPalette, en: bool) -> (Color32, String) {
     let cfg_ok = matches!(report.cfg, CfgOutcome::Written | CfgOutcome::Already);
     match &report.launch {
         LaunchOutcome::Added | LaunchOutcome::AlreadyPresent if cfg_ok => {
@@ -1001,7 +1073,7 @@ fn describe_install(report: &ActionReport, en: bool) -> (Color32, String) {
                     "Setup is installed. Start Steam again, then fully restart Dota.",
                 )
             };
-            (COLOR_READY, text.to_string())
+            (palette.status_ok, text.to_string())
         }
         LaunchOutcome::Batch {
             updated,
@@ -1021,7 +1093,7 @@ fn describe_install(report: &ActionReport, en: bool) -> (Color32, String) {
                 } else {
                     format!("已更新 {updated} 个，原本就绪 {already} 个，以下账号失败：{names}")
                 };
-                (COLOR_ERROR, text)
+                (palette.status_error, text)
             } else if *skipped_steam_running > 0 {
                 let text = if en {
                     format!(
@@ -1032,7 +1104,7 @@ fn describe_install(report: &ActionReport, en: bool) -> (Color32, String) {
                         "部分完成：已更新 {updated} 个，原本就绪 {already} 个，另有 {skipped_steam_running} 个因 Steam 启动而被跳过。请完全退出 Steam 后再点一次。"
                     )
                 };
-                (COLOR_STACK_WINDOW, text)
+                (palette.status_warn, text)
             } else {
                 let text = if en {
                     format!(
@@ -1043,11 +1115,11 @@ fn describe_install(report: &ActionReport, en: bool) -> (Color32, String) {
                         "批量安装完成：已更新 {updated} 个账号，{already} 个原本已包含启动项，{skipped_missing} 个缺少 localconfig.vdf。请重启 Steam 与 Dota。"
                     )
                 };
-                (COLOR_READY, text)
+                (palette.status_ok, text)
             }
         }
         LaunchOutcome::SkippedSteamRunning if cfg_ok => (
-            COLOR_STACK_WINDOW,
+            palette.status_warn,
             tr(
                 en,
                 "配置文件已放入 Dota 目录。启动项尚未修改：请完全退出 Steam（含托盘图标）后再次点击安装配置。",
@@ -1056,7 +1128,7 @@ fn describe_install(report: &ActionReport, en: bool) -> (Color32, String) {
             .to_string(),
         ),
         LaunchOutcome::SkippedNoSteam if cfg_ok => (
-            COLOR_STACK_WINDOW,
+            palette.status_warn,
             tr(
                 en,
                 "配置文件已放入 Dota 目录。未找到 Steam，请手动在启动项加上 -gamestateintegration。",
@@ -1065,7 +1137,7 @@ fn describe_install(report: &ActionReport, en: bool) -> (Color32, String) {
             .to_string(),
         ),
         LaunchOutcome::SkippedNoAccount if cfg_ok => (
-            COLOR_STACK_WINDOW,
+            palette.status_warn,
             tr(
                 en,
                 "配置文件已放入 Dota 目录。未找到可写入的 Steam 账号，启动项未改。",
@@ -1074,7 +1146,7 @@ fn describe_install(report: &ActionReport, en: bool) -> (Color32, String) {
             .to_string(),
         ),
         LaunchOutcome::SkippedNoFile if cfg_ok => (
-            COLOR_STACK_WINDOW,
+            palette.status_warn,
             tr(
                 en,
                 "配置文件已放入 Dota 目录。所选账号缺少 localconfig.vdf，启动项未改。",
@@ -1083,18 +1155,22 @@ fn describe_install(report: &ActionReport, en: bool) -> (Color32, String) {
             .to_string(),
         ),
         LaunchOutcome::Failed(message) if cfg_ok => (
-            COLOR_ERROR,
+            palette.status_error,
             if en {
                 format!("The cfg was written. Launch options could not be updated: {message}")
             } else {
                 format!("配置文件已写入。修改启动项失败：{message}")
             },
         ),
-        _ => (COLOR_ERROR, join_outcome(report, en, true)),
+        _ => (palette.status_error, join_outcome(report, en, true)),
     }
 }
 
-fn describe_uninstall(report: &ActionReport, en: bool) -> (Color32, String) {
+fn describe_uninstall(
+    report: &ActionReport,
+    palette: &PanelPalette,
+    en: bool,
+) -> (Color32, String) {
     let cfg_ok = matches!(report.cfg, CfgOutcome::Removed | CfgOutcome::Absent);
     match &report.launch {
         LaunchOutcome::Removed | LaunchOutcome::AlreadyAbsent if cfg_ok => {
@@ -1109,7 +1185,7 @@ fn describe_uninstall(report: &ActionReport, en: bool) -> (Color32, String) {
                     "Removed this tool's cfg and -gamestateintegration from the launch options.",
                 )
             };
-            (COLOR_READY, text.to_string())
+            (palette.status_ok, text.to_string())
         }
         LaunchOutcome::Batch {
             updated,
@@ -1129,7 +1205,7 @@ fn describe_uninstall(report: &ActionReport, en: bool) -> (Color32, String) {
                 } else {
                     format!("已清理 {updated} 个，以下账号失败：{names}")
                 };
-                (COLOR_ERROR, text)
+                (palette.status_error, text)
             } else if *skipped_steam_running > 0 {
                 let text = if en {
                     format!(
@@ -1140,7 +1216,7 @@ fn describe_uninstall(report: &ActionReport, en: bool) -> (Color32, String) {
                         "部分清理：已清理 {updated} 个，原本无该参数 {already} 个，另有 {skipped_steam_running} 个因 Steam 启动而被跳过。请完全退出 Steam 后重试。"
                     )
                 };
-                (COLOR_STACK_WINDOW, text)
+                (palette.status_warn, text)
             } else {
                 let text = if en {
                     format!(
@@ -1151,7 +1227,7 @@ fn describe_uninstall(report: &ActionReport, en: bool) -> (Color32, String) {
                         "批量卸载完成：已清理 {updated} 个账号，{already} 个原本无该启动项，{skipped_missing} 个缺少 localconfig.vdf。"
                     )
                 };
-                (COLOR_READY, text)
+                (palette.status_ok, text)
             }
         }
         LaunchOutcome::SkippedSteamRunning if cfg_ok => {
@@ -1168,9 +1244,9 @@ fn describe_uninstall(report: &ActionReport, en: bool) -> (Color32, String) {
                     "The cfg was deleted. Launch options are unchanged: exit Steam completely, including the tray icon, then click Remove setup again.",
                 )
             };
-            (COLOR_STACK_WINDOW, text.to_string())
+            (palette.status_warn, text.to_string())
         }
-        _ => (COLOR_ERROR, join_outcome(report, en, false)),
+        _ => (palette.status_error, join_outcome(report, en, false)),
     }
 }
 

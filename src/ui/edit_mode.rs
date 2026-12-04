@@ -1,9 +1,9 @@
 use crate::config::{
-    COMPACT_LAYOUT_KEY, DEFAULT_LAYOUT_KEY, HudConfig, HudLayout, WidgetId, WidgetStyle,
+    Bars, COMPACT_LAYOUT_KEY, DEFAULT_LAYOUT_KEY, HudConfig, HudLayout, WidgetId, WidgetStyle,
 };
 use crate::ui::paint;
-use crate::ui::theme::*;
-use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Vec2};
+use crate::ui::theme::{self, PanelPalette, UiTheme, rgba};
+use eframe::egui::{self, Align2, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use std::collections::HashMap;
 
 const SNAP_THRESHOLD: f32 = 8.0;
@@ -13,6 +13,7 @@ pub enum EditAction {
     SaveAndLock(HudConfig),
     DiscardAndLock,
     OpenSettings,
+    SetTheme(UiTheme),
     Quit,
 }
 
@@ -40,7 +41,7 @@ impl EditModeState {
         Self {
             draft: current.clone(),
             original: current.clone(),
-            selected: WidgetId::Timers,
+            selected: WidgetId::TimerCamp,
             dragging: None,
             new_layout_name: String::new(),
             layout_name_error: None,
@@ -72,30 +73,39 @@ impl EditModeState {
     }
 
     /// 绘制所有框体的魔兽蓝高亮边框、处理拖拽吸附，并弹出 HUD 编辑模式控制窗
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         screen: Rect,
         widget_rects: &HashMap<WidgetId, Rect>,
+        bars: &Bars,
+        current_theme: UiTheme,
         en: bool,
         notices: &EditNotices<'_>,
     ) -> EditAction {
         self.snap_x.clear();
         self.snap_y.clear();
+        let palette = theme::palette(current_theme);
 
-        // 1. 框体拖拽与蓝色选中框交互层
+        // 1. 框体拖拽与命中检测（先处理交互，再分层绘制以保证选中/悬停框体永远在最顶层）
         let painter = ui.painter().clone();
+        let mut hovered_id: Option<WidgetId> = None;
+
         for id in WidgetId::ALL {
             let Some(&rect) = widget_rects.get(&id) else {
                 continue;
             };
-            let hit_rect = rect.expand(5.0);
+            let hit_rect = rect.expand(2.0);
             let resp = ui.interact(
                 hit_rect,
                 ui.id().with(("edit-widget", id)),
                 Sense::click_and_drag(),
             );
 
+            if resp.hovered() {
+                hovered_id = Some(id);
+            }
             if resp.clicked() || resp.drag_started() {
                 self.selected = id;
                 self.unsaved_warning = false;
@@ -123,7 +133,7 @@ impl EditModeState {
                 let h = screen.height().max(1.0);
                 let layout = self.draft.current_layout_mut().get_mut(id);
                 layout.x = ((clamped_x - screen.min.x) / w).clamp(0.0, 0.98);
-                if layout.grow_up {
+                if id.supports_grow_up() && layout.grow_up {
                     layout.y = ((clamped_y + rect.height() - screen.min.y) / h).clamp(0.02, 1.0);
                 } else {
                     layout.y = ((clamped_y - screen.min.y) / h).clamp(0.0, 0.98);
@@ -132,13 +142,30 @@ impl EditModeState {
             if resp.drag_stopped() {
                 self.dragging = None;
             }
+        }
 
+        // 先画普通框体，再画悬停框体，最后画选中框体，确保选中框体标签不被遮挡
+        for id in WidgetId::ALL {
+            if id == self.selected || Some(id) == hovered_id {
+                continue;
+            }
+            if let Some(&rect) = widget_rects.get(&id) {
+                paint::draw_edit_widget_frame(&painter, rect, id.label(en), false, false);
+            }
+        }
+        if let Some(hid) = hovered_id
+            && hid != self.selected
+            && let Some(&rect) = widget_rects.get(&hid)
+        {
+            paint::draw_edit_widget_frame(&painter, rect, hid.label(en), false, true);
+        }
+        if let Some(&rect) = widget_rects.get(&self.selected) {
             paint::draw_edit_widget_frame(
                 &painter,
                 rect,
-                id.label(en),
-                self.selected == id,
-                resp.hovered(),
+                self.selected.label(en),
+                true,
+                hovered_id == Some(self.selected),
             );
         }
 
@@ -146,11 +173,20 @@ impl EditModeState {
             paint::draw_snap_guides(&painter, screen, &self.snap_x, &self.snap_y);
         }
 
-        // 2. 顶部轻提示横幅（告知当前为编辑模式及托盘唤起方式）
-        self.draw_top_banner(&painter, screen, en, notices.first_run_tip);
+        // 2. 顶部轻提示横幅
+        self.draw_top_banner(&painter, screen, palette, en, notices.first_run_tip);
 
-        // 3. 魔兽风格「HUD 编辑模式」浮动控制面板（对应参考图 2 左侧窗口）
-        self.show_control_panel(ui.ctx(), screen, widget_rects, en, notices)
+        // 3. 「HUD 编辑模式」浮动控制面板
+        self.show_control_panel(
+            ui.ctx(),
+            screen,
+            widget_rects,
+            bars,
+            current_theme,
+            palette,
+            en,
+            notices,
+        )
     }
 
     fn apply_snap(
@@ -166,7 +202,6 @@ impl EditModeState {
         let mut gx = Vec::new();
         let mut gy = Vec::new();
 
-        // 元素边缘与屏幕中心磁吸优先
         let mut snapped_x = false;
         let mut snapped_y = false;
 
@@ -228,7 +263,6 @@ impl EditModeState {
             }
         }
 
-        // 若未贴附元素，则贴附网格
         if self.draft.snap_to_grid {
             let step = self.draft.grid_size.clamp(12.0, 96.0);
             if !snapped_x {
@@ -248,382 +282,635 @@ impl EditModeState {
         (Pos2::new(x, y), gx, gy)
     }
 
-    fn draw_top_banner(&self, painter: &egui::Painter, screen: Rect, en: bool, first_run_tip: bool) {
+    fn draw_top_banner(
+        &self,
+        painter: &egui::Painter,
+        screen: Rect,
+        palette: &PanelPalette,
+        en: bool,
+        first_run_tip: bool,
+    ) {
         let text = if first_run_tip {
             tr(
                 en,
-                "HUD 编辑模式 — 拖动蓝色框体自由排版；点「保存并锁定」后穿透覆盖游戏，右键系统托盘可随时重新打开",
-                "HUD Edit Mode — Drag blue frames to arrange. Click Save & Lock for click-through overlay; use system tray to reopen",
+                "HUD 编辑模式 — 每个计时与道具槽均可单独拖动与切换「计时条/方格」；点「保存并锁定」后穿透覆盖游戏",
+                "HUD Edit Mode — Drag each timer or item slot independently and choose Bar/Tile; click Save & Lock for click-through",
             )
         } else {
             tr(
                 en,
-                "HUD 编辑模式 — 拖动任意蓝色框体调整位置，点击框体在面板中微调样式",
-                "HUD Edit Mode — Drag blue frames to reposition, click any frame to customize",
+                "HUD 编辑模式 — 每个计时与道具槽已拆分为独立框体，拖动调整位置，点击框体切换条/方格形态",
+                "HUD Edit Mode — Every timer and item slot is an independent frame; drag to place, click to switch Bar/Tile",
             )
         };
-        let bar_w = (screen.width() * 0.68).clamp(420.0, 780.0);
-        let rect = Rect::from_center_size(Pos2::new(screen.center().x, screen.min.y + 24.0), Vec2::new(bar_w, 28.0));
-        painter.rect_filled(rect, 4.0, PANEL_HEADER_BG);
+        let bar_w = (screen.width() * 0.70).clamp(440.0, 840.0);
+        let rect = Rect::from_center_size(
+            Pos2::new(screen.center().x, screen.min.y + 24.0),
+            Vec2::new(bar_w, 30.0),
+        );
+        painter.rect_filled(rect, 5.0, palette.banner_bg);
         painter.rect_stroke(
             rect,
-            4.0,
-            egui::Stroke::new(1.2, PANEL_BORDER),
-            egui::StrokeKind::Inside,
+            5.0,
+            Stroke::new(1.3, palette.banner_border),
+            StrokeKind::Inside,
         );
-        paint::draw_outlined_text(
-            painter,
+        painter.text(
             rect.center(),
-            egui::Align2::CENTER_CENTER,
+            Align2::CENTER_CENTER,
             text,
-            egui::FontId::proportional(12.5),
-            TEXT_GOLD,
-            1.0,
+            FontId::proportional(12.5),
+            palette.banner_text,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_control_panel(
         &mut self,
         ctx: &egui::Context,
         screen: Rect,
         widget_rects: &HashMap<WidgetId, Rect>,
+        bars: &Bars,
+        current_theme: UiTheme,
+        palette: &PanelPalette,
         en: bool,
         notices: &EditNotices<'_>,
     ) -> EditAction {
         let mut action = EditAction::None;
         let default_pos = Pos2::new(
-            (screen.center().x - 190.0).max(20.0),
-            (screen.min.y + 72.0).max(52.0),
+            (screen.center().x - 205.0).max(20.0),
+            (screen.min.y + 64.0).max(48.0),
         );
 
-        egui::Window::new(RichText::new(tr(en, "HUD 编辑模式", "HUD Edit Mode")).color(TEXT_GOLD).strong())
-            .id(egui::Id::new("wow-hud-edit-window"))
-            .default_pos(default_pos)
-            .default_width(370.0)
-            .resizable(false)
-            .collapsible(false)
-            .frame(wow_window_frame())
-            .show(ctx, |ui| {
-                ui.set_min_width(346.0);
+        egui::Window::new(
+            RichText::new(tr(en, "HUD 编辑模式", "HUD Edit Mode"))
+                .color(palette.title_text)
+                .strong(),
+        )
+        .id(egui::Id::new("wow-hud-edit-window"))
+        .default_pos(default_pos)
+        .default_width(400.0)
+        .resizable(false)
+        .collapsible(false)
+        .frame(theme::panel_window_frame(palette))
+        .show(ctx, |ui| {
+            ui.set_min_width(376.0);
 
-                // --- 布局预设选择与管理 ---
-                ui.label(RichText::new(tr(en, "布局预设", "Layout Profile")).color(TEXT_GOLD).size(12.5));
-                ui.horizontal(|ui| {
-                    let current_key = self.draft.active_layout.clone();
-                    let current_name = HudConfig::layout_display_name(&current_key, en).to_string();
-                    egui::ComboBox::from_id_salt("hud-layout-combo")
-                        .width(175.0)
-                        .selected_text(current_name)
-                        .show_ui(ui, |ui| {
-                            let keys: Vec<String> = self.draft.layouts.keys().cloned().collect();
-                            for key in keys {
-                                let label = HudConfig::layout_display_name(&key, en).to_string();
-                                if ui
-                                    .selectable_label(self.draft.active_layout == key, label)
-                                    .clicked()
-                                {
-                                    self.draft.active_layout = key;
-                                }
-                            }
-                        });
-
-                    if ui.button(tr(en, "重置预设", "Reset")).clicked() {
-                        let preset = if self.draft.active_layout == COMPACT_LAYOUT_KEY {
-                            HudLayout::compact_preset()
-                        } else {
-                            HudLayout::standard_preset()
-                        };
-                        *self.draft.current_layout_mut() = preset;
-                    }
-
-                    let is_builtin = matches!(
-                        self.draft.active_layout.as_str(),
-                        DEFAULT_LAYOUT_KEY | COMPACT_LAYOUT_KEY
-                    );
-                    let can_delete = !is_builtin && self.draft.layouts.len() > 1;
-                    if ui
-                        .add_enabled(can_delete, egui::Button::new(tr(en, "删除", "Delete")))
-                        .clicked()
-                    {
-                        let key = self.draft.active_layout.clone();
-                        self.draft.layouts.remove(&key);
-                        self.draft.active_layout = if self.draft.layouts.contains_key(DEFAULT_LAYOUT_KEY) {
-                            DEFAULT_LAYOUT_KEY.to_string()
-                        } else {
-                            self.draft
-                                .layouts
-                                .keys()
-                                .next()
-                                .cloned()
-                                .unwrap_or_else(|| DEFAULT_LAYOUT_KEY.to_string())
-                        };
-                    }
-                });
-
-                ui.horizontal(|ui| {
-                    let edit_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.new_layout_name)
-                            .desired_width(175.0)
-                            .char_limit(48)
-                            .hint_text(tr(en, "新布局名称…", "New layout name…")),
-                    );
-                    if edit_resp.changed() {
-                        self.layout_name_error = None;
-                    }
-                    let trimmed = self.new_layout_name.trim();
-                    let can_create = !trimmed.is_empty();
-                    if ui
-                        .add_enabled(can_create, egui::Button::new(tr(en, "复制为新布局", "Duplicate")))
-                        .clicked()
-                    {
-                        let name = trimmed.to_string();
-                        if matches!(name.as_str(), DEFAULT_LAYOUT_KEY | COMPACT_LAYOUT_KEY)
-                            || self.draft.layouts.contains_key(&name)
-                        {
-                            self.layout_name_error = Some(
-                                tr(
-                                    en,
-                                    "该名称已被占用或为内置预设名，请换一个名称。",
-                                    "Name already exists or is reserved. Choose another name.",
+            let max_body_h = (screen.height() * 0.70).clamp(300.0, 620.0);
+            egui::ScrollArea::vertical()
+                .id_salt("hud-edit-body-scroll")
+                .auto_shrink([false, true])
+                .max_height(max_body_h)
+                .show(ui, |ui| {
+                    // --- 面板主题与布局预设 ---
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr(en, "布局预设", "Layout Profile"))
+                                .color(palette.section_text)
+                                .strong()
+                                .size(12.5),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .selectable_label(
+                                    current_theme == UiTheme::Light,
+                                    tr(en, "浅色", "Light"),
                                 )
-                                .to_string(),
+                                .clicked()
+                                && current_theme != UiTheme::Light
+                            {
+                                action = EditAction::SetTheme(UiTheme::Light);
+                            }
+                            if ui
+                                .selectable_label(
+                                    current_theme == UiTheme::Dark,
+                                    tr(en, "深色", "Dark"),
+                                )
+                                .clicked()
+                                && current_theme != UiTheme::Dark
+                            {
+                                action = EditAction::SetTheme(UiTheme::Dark);
+                            }
+                            ui.label(
+                                RichText::new(tr(en, "主题：", "Theme:"))
+                                    .color(palette.text_muted)
+                                    .size(12.0),
                             );
-                        } else {
-                            let cloned = self.draft.current_layout().clone();
-                            self.draft.layouts.insert(name.clone(), cloned);
-                            self.draft.active_layout = name;
-                            self.new_layout_name.clear();
-                            self.layout_name_error = None;
-                        }
-                    }
-                });
-                if let Some(err) = &self.layout_name_error {
-                    ui.label(RichText::new(err).color(COLOR_ERROR).size(11.5));
-                }
-
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                // --- 网格与磁吸选项 ---
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.draft.show_grid, tr(en, "显示网格", "Show Grid"));
-                    ui.add(
-                        egui::Slider::new(&mut self.draft.grid_size, 12.0..=96.0)
-                            .fixed_decimals(0)
-                            .suffix(" px"),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.draft.snap_to_grid, tr(en, "吸附网格", "Snap to Grid"));
-                    ui.checkbox(
-                        &mut self.draft.snap_to_elements,
-                        tr(en, "贴附到界面元素上", "Snap to Elements"),
-                    );
-                });
-                ui.checkbox(
-                    &mut self.draft.show_tenths,
-                    tr(en, "剩余低于 60 秒显示小数位 (如 9.4)", "Show tenths under 60s (e.g. 9.4)"),
-                );
-
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                // --- 框体开关列表（双列，对齐参考图 2）---
-                ui.label(RichText::new(tr(en, "HUD 框体（勾选显隐，点名称编辑）", "HUD Frames")).color(TEXT_GOLD).size(12.5));
-                egui::Grid::new("hud-widgets-grid")
-                    .num_columns(2)
-                    .spacing([12.0, 4.0])
-                    .show(ui, |ui| {
-                        for (idx, id) in WidgetId::ALL.iter().copied().enumerate() {
-                            ui.horizontal(|ui| {
-                                let enabled = &mut self.draft.current_layout_mut().get_mut(id).enabled;
-                                ui.checkbox(enabled, "");
-                                let selected = self.selected == id;
-                                if ui.selectable_label(selected, id.label(en)).clicked() {
-                                    self.selected = id;
-                                }
-                            });
-                            if idx % 2 == 1 {
-                                ui.end_row();
-                            }
-                        }
+                        });
                     });
-
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                // --- 选中框体的属性检查器 ---
-                let sel_id = self.selected;
-                ui.label(
-                    RichText::new(format!(
-                        "{}: {}",
-                        tr(en, "框体属性", "Selected Frame"),
-                        sel_id.label(en)
-                    ))
-                    .color(TEXT_GOLD)
-                    .size(12.5),
-                );
-                {
-                    let cfg = self.draft.current_layout_mut().get_mut(sel_id);
-
-                    // 样式切换
-                    if sel_id.supports_tile_style() {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(tr(en, "形态", "Style")).color(TEXT_MUTED));
-                            ui.selectable_value(&mut cfg.style, WidgetStyle::Bar, tr(en, "计时条", "Timer Bars"));
-                            ui.selectable_value(&mut cfg.style, WidgetStyle::Tile, tr(en, "倒计时方格", "Aura Tiles"));
-                        });
-                    } else if sel_id.supports_row_style() {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(tr(en, "排列", "Layout")).color(TEXT_MUTED));
-                            ui.selectable_value(&mut cfg.style, WidgetStyle::Row, tr(en, "横向标签", "Horizontal Tags"));
-                            ui.selectable_value(&mut cfg.style, WidgetStyle::Bar, tr(en, "纵向列表", "Vertical List"));
-                        });
-                    }
-
-                    egui::Grid::new("widget-props-grid")
-                        .num_columns(2)
-                        .spacing([10.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(tr(en, "宽度", "Width")).color(TEXT_MUTED));
-                            ui.add(egui::Slider::new(&mut cfg.width, 140.0..=520.0).fixed_decimals(0).suffix(" px"));
-                            ui.end_row();
-
-                            if cfg.style == WidgetStyle::Tile {
-                                ui.label(RichText::new(tr(en, "方格边长", "Tile Size")).color(TEXT_MUTED));
-                                ui.add(egui::Slider::new(&mut cfg.tile_size, 40.0..=84.0).fixed_decimals(0).suffix(" px"));
-                                ui.end_row();
-                            } else {
-                                ui.label(RichText::new(tr(en, "条高", "Bar Height")).color(TEXT_MUTED));
-                                ui.add(egui::Slider::new(&mut cfg.bar_height, 16.0..=40.0).fixed_decimals(0).suffix(" px"));
-                                ui.end_row();
-                            }
-
-                            ui.label(RichText::new(tr(en, "缩放", "Scale")).color(TEXT_MUTED));
-                            ui.add(egui::Slider::new(&mut cfg.scale, 0.7..=1.6).step_by(0.05));
-                            ui.end_row();
-
-                            ui.label(RichText::new(tr(en, "透明度", "Opacity")).color(TEXT_MUTED));
-                            ui.add(egui::Slider::new(&mut cfg.opacity, 0.35..=1.0).step_by(0.02));
-                            ui.end_row();
-
-                            ui.label(RichText::new(tr(en, "间距", "Spacing")).color(TEXT_MUTED));
-                            ui.add(egui::Slider::new(&mut cfg.spacing, 0.0..=12.0).fixed_decimals(0).suffix(" px"));
-                            ui.end_row();
-                        });
 
                     ui.horizontal(|ui| {
-                        if sel_id != WidgetId::IdleBadge && sel_id != WidgetId::EnemiesVisible {
-                            let prev_grow_up = cfg.grow_up;
-                            if ui
-                                .checkbox(&mut cfg.grow_up, tr(en, "向上堆叠", "Grow Up"))
-                                .changed()
-                                && prev_grow_up != cfg.grow_up
-                                && let Some(&rect) = widget_rects.get(&sel_id)
-                            {
-                                let h = screen.height().max(1.0);
-                                if cfg.grow_up {
-                                    cfg.y = ((rect.max.y - screen.min.y) / h).clamp(0.02, 1.0);
-                                } else {
-                                    cfg.y = ((rect.min.y - screen.min.y) / h).clamp(0.0, 0.98);
+                        let current_key = self.draft.active_layout.clone();
+                        let current_name =
+                            HudConfig::layout_display_name(&current_key, en).to_string();
+                        egui::ComboBox::from_id_salt("hud-layout-combo")
+                            .width(185.0)
+                            .selected_text(current_name)
+                            .show_ui(ui, |ui| {
+                                let keys: Vec<String> = self.draft.layouts.keys().cloned().collect();
+                                for key in keys {
+                                    let label =
+                                        HudConfig::layout_display_name(&key, en).to_string();
+                                    if ui
+                                        .selectable_label(self.draft.active_layout == key, label)
+                                        .clicked()
+                                    {
+                                        self.draft.active_layout = key;
+                                    }
                                 }
-                            }
+                            });
+
+                        if ui.button(tr(en, "重置预设", "Reset")).clicked() {
+                            let preset = if self.draft.active_layout == COMPACT_LAYOUT_KEY {
+                                HudLayout::compact_preset()
+                            } else {
+                                HudLayout::standard_preset()
+                            };
+                            *self.draft.current_layout_mut() = preset;
                         }
-                        if sel_id.supports_sort() {
-                            ui.checkbox(&mut cfg.sort_by_remaining, tr(en, "按剩余时间排序", "Sort by Time"));
+
+                        let is_builtin = matches!(
+                            self.draft.active_layout.as_str(),
+                            DEFAULT_LAYOUT_KEY | COMPACT_LAYOUT_KEY
+                        );
+                        let can_delete = !is_builtin && self.draft.layouts.len() > 1;
+                        if ui
+                            .add_enabled(can_delete, egui::Button::new(tr(en, "删除", "Delete")))
+                            .clicked()
+                        {
+                            let key = self.draft.active_layout.clone();
+                            self.draft.layouts.remove(&key);
+                            self.draft.active_layout =
+                                if self.draft.layouts.contains_key(DEFAULT_LAYOUT_KEY) {
+                                    DEFAULT_LAYOUT_KEY.to_string()
+                                } else {
+                                    self.draft
+                                        .layouts
+                                        .keys()
+                                        .next()
+                                        .cloned()
+                                        .unwrap_or_else(|| DEFAULT_LAYOUT_KEY.to_string())
+                                };
                         }
                     });
-                }
 
-                if let Some(err) = notices.listen_error {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{}{err}",
-                            tr(en, "GSI 监听异常：", "GSI listener error: ")
-                        ))
-                        .color(COLOR_ERROR)
-                        .size(12.0),
-                    );
-                }
-                if let Some(err) = notices.tray_error {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{}{err}",
-                            tr(
-                                en,
-                                "系统托盘不可用（锁定后将无法从托盘重新打开）：",
-                                "System tray unavailable (cannot reopen from tray after locking): "
+                    ui.horizontal(|ui| {
+                        let edit_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.new_layout_name)
+                                .desired_width(185.0)
+                                .char_limit(48)
+                                .hint_text(tr(en, "新布局名称…", "New layout name…")),
+                        );
+                        if edit_resp.changed() {
+                            self.layout_name_error = None;
+                        }
+                        let trimmed = self.new_layout_name.trim();
+                        let can_create = !trimmed.is_empty();
+                        if ui
+                            .add_enabled(
+                                can_create,
+                                egui::Button::new(tr(en, "复制为新布局", "Duplicate")),
                             )
-                        ))
-                        .color(COLOR_ERROR)
-                        .size(12.0),
+                            .clicked()
+                        {
+                            let name = trimmed.to_string();
+                            if matches!(name.as_str(), DEFAULT_LAYOUT_KEY | COMPACT_LAYOUT_KEY)
+                                || self.draft.layouts.contains_key(&name)
+                            {
+                                self.layout_name_error = Some(
+                                    tr(
+                                        en,
+                                        "该名称已被占用或为内置预设名，请换一个名称。",
+                                        "Name already exists or is reserved. Choose another name.",
+                                    )
+                                    .to_string(),
+                                );
+                            } else {
+                                let cloned = self.draft.current_layout().clone();
+                                self.draft.layouts.insert(name.clone(), cloned);
+                                self.draft.active_layout = name;
+                                self.new_layout_name.clear();
+                                self.layout_name_error = None;
+                            }
+                        }
+                    });
+                    if let Some(err) = &self.layout_name_error {
+                        ui.label(RichText::new(err).color(palette.status_error).size(11.5));
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    // --- 网格与磁吸选项 ---
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.draft.show_grid, tr(en, "显示网格", "Show Grid"));
+                        ui.add(
+                            egui::Slider::new(&mut self.draft.grid_size, 12.0..=96.0)
+                                .fixed_decimals(0)
+                                .suffix(" px"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(
+                            &mut self.draft.snap_to_grid,
+                            tr(en, "吸附网格", "Snap to Grid"),
+                        );
+                        ui.checkbox(
+                            &mut self.draft.snap_to_elements,
+                            tr(en, "贴附到界面元素上", "Snap to Elements"),
+                        );
+                    });
+                    ui.checkbox(
+                        &mut self.draft.show_tenths,
+                        tr(
+                            en,
+                            "剩余低于 60 秒显示小数位 (如 9.4)",
+                            "Show tenths under 60s (e.g. 9.4)",
+                        ),
                     );
-                }
-                if let Some(err) = notices.save_error {
+
+                    ui.add_space(6.0);
+                    ui.separator();
                     ui.add_space(4.0);
-                    ui.label(RichText::new(err).color(COLOR_ERROR).size(12.0));
-                }
-                if self.unsaved_warning {
-                    ui.add_space(4.0);
+
+                    // --- 分组独立框体列表（地图计时 7 / 道具冷却 8 / 预警与敌方 4）---
                     ui.label(
                         RichText::new(tr(
                             en,
-                            "当前有未保存的布局改动，请点击「保存并锁定」或「撤销变更」。",
-                            "Unsaved changes: click Save & Lock or Revert All.",
+                            "独立 HUD 框体（勾选显隐，点名称单独编辑形态与尺寸）",
+                            "Independent HUD Frames (toggle visibility, click to edit style)",
                         ))
-                        .color(COLOR_STACK_WINDOW)
-                        .size(12.0),
+                        .color(palette.section_text)
+                        .strong()
+                        .size(12.5),
                     );
+
+                    ui.add_space(4.0);
+                    self.render_widget_group(
+                        ui,
+                        "group-timers",
+                        tr(en, "地图计时（7 项独立）", "Map Timers (7)"),
+                        &WidgetId::TIMERS,
+                        palette,
+                        en,
+                        true,
+                    );
+
+                    ui.add_space(4.0);
+                    self.render_widget_group(
+                        ui,
+                        "group-items",
+                        tr(en, "道具冷却（8 槽位独立）", "Item Cooldowns (8 Slots)"),
+                        &WidgetId::ITEMS,
+                        palette,
+                        en,
+                        true,
+                    );
+
+                    ui.add_space(4.0);
+                    self.render_widget_group(
+                        ui,
+                        "group-others",
+                        tr(en, "预警、小地图与角标", "Alerts & Minimap"),
+                        &WidgetId::OTHERS,
+                        palette,
+                        en,
+                        false,
+                    );
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    // --- 选中框体的属性检查器 ---
+                    let sel_id = self.selected;
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            tr(en, "当前选中框体", "Selected Frame"),
+                            sel_id.label(en)
+                        ))
+                        .color(palette.section_text)
+                        .strong()
+                        .size(12.5),
+                    );
+
+                    if !sel_id.is_feature_enabled(bars) {
+                        ui.label(
+                            RichText::new(tr(
+                                en,
+                                "提示：该项当前在「功能设置」中已关闭，对局时不会显示。",
+                                "Note: Disabled in Settings; won't appear in-match until enabled.",
+                            ))
+                            .color(palette.status_warn)
+                            .size(11.5),
+                        );
+                    }
+
+                    {
+                        let cfg = self.draft.current_layout_mut().get_mut(sel_id);
+
+                        if sel_id.supports_tile_style() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(tr(en, "展示形态", "Style"))
+                                        .color(palette.text_muted),
+                                );
+                                ui.selectable_value(
+                                    &mut cfg.style,
+                                    WidgetStyle::Bar,
+                                    tr(en, "计时条", "Timer Bar"),
+                                );
+                                ui.selectable_value(
+                                    &mut cfg.style,
+                                    WidgetStyle::Tile,
+                                    tr(en, "倒计时方格", "Countdown Tile"),
+                                );
+                            });
+                        } else if sel_id.supports_row_style() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(tr(en, "排列方式", "Layout"))
+                                        .color(palette.text_muted),
+                                );
+                                ui.selectable_value(
+                                    &mut cfg.style,
+                                    WidgetStyle::Row,
+                                    tr(en, "横向标签", "Horizontal Tags"),
+                                );
+                                ui.selectable_value(
+                                    &mut cfg.style,
+                                    WidgetStyle::Bar,
+                                    tr(en, "纵向列表", "Vertical List"),
+                                );
+                            });
+                        }
+
+                        let single = sel_id.is_single_entity();
+                        egui::Grid::new("widget-props-grid")
+                            .num_columns(2)
+                            .spacing([10.0, 4.0])
+                            .show(ui, |ui| {
+                                if !single || cfg.style != WidgetStyle::Tile {
+                                    ui.label(
+                                        RichText::new(tr(en, "宽度", "Width"))
+                                            .color(palette.text_muted),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut cfg.width, 120.0..=520.0)
+                                            .fixed_decimals(0)
+                                            .suffix(" px"),
+                                    );
+                                    ui.end_row();
+                                }
+
+                                if cfg.style == WidgetStyle::Tile {
+                                    ui.label(
+                                        RichText::new(tr(en, "方格边长", "Tile Size"))
+                                            .color(palette.text_muted),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut cfg.tile_size, 38.0..=88.0)
+                                            .fixed_decimals(0)
+                                            .suffix(" px"),
+                                    );
+                                    ui.end_row();
+                                } else {
+                                    ui.label(
+                                        RichText::new(tr(en, "条高", "Bar Height"))
+                                            .color(palette.text_muted),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut cfg.bar_height, 16.0..=42.0)
+                                            .fixed_decimals(0)
+                                            .suffix(" px"),
+                                    );
+                                    ui.end_row();
+                                }
+
+                                ui.label(
+                                    RichText::new(tr(en, "缩放", "Scale"))
+                                        .color(palette.text_muted),
+                                );
+                                ui.add(egui::Slider::new(&mut cfg.scale, 0.7..=1.6).step_by(0.05));
+                                ui.end_row();
+
+                                ui.label(
+                                    RichText::new(tr(en, "透明度", "Opacity"))
+                                        .color(palette.text_muted),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut cfg.opacity, 0.35..=1.0).step_by(0.02),
+                                );
+                                ui.end_row();
+
+                                if !single && sel_id != WidgetId::IdleBadge {
+                                    ui.label(
+                                        RichText::new(tr(en, "间距", "Spacing"))
+                                            .color(palette.text_muted),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut cfg.spacing, 0.0..=12.0)
+                                            .fixed_decimals(0)
+                                            .suffix(" px"),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+
+                        if sel_id.supports_grow_up() || sel_id.supports_sort() {
+                            ui.horizontal(|ui| {
+                                if sel_id.supports_grow_up() {
+                                    let prev_grow_up = cfg.grow_up;
+                                    if ui
+                                        .checkbox(&mut cfg.grow_up, tr(en, "向上堆叠", "Grow Up"))
+                                        .changed()
+                                        && prev_grow_up != cfg.grow_up
+                                        && let Some(&rect) = widget_rects.get(&sel_id)
+                                    {
+                                        let h = screen.height().max(1.0);
+                                        if cfg.grow_up {
+                                            cfg.y = ((rect.max.y - screen.min.y) / h)
+                                                .clamp(0.02, 1.0);
+                                        } else {
+                                            cfg.y = ((rect.min.y - screen.min.y) / h)
+                                                .clamp(0.0, 0.98);
+                                        }
+                                    }
+                                }
+                                if sel_id.supports_sort() {
+                                    ui.checkbox(
+                                        &mut cfg.sort_by_remaining,
+                                        tr(en, "按剩余时间排序", "Sort by Time"),
+                                    );
+                                }
+                            });
+                        }
+                    }
+
+                    if let Some(err) = notices.listen_error {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{}{err}",
+                                tr(en, "GSI 监听异常：", "GSI listener error: ")
+                            ))
+                            .color(palette.status_error)
+                            .size(12.0),
+                        );
+                    }
+                    if let Some(err) = notices.tray_error {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{}{err}",
+                                tr(
+                                    en,
+                                    "系统托盘不可用（锁定后将无法从托盘重新打开）：",
+                                    "System tray unavailable (cannot reopen from tray after locking): "
+                                )
+                            ))
+                            .color(palette.status_error)
+                            .size(12.0),
+                        );
+                    }
+                    if let Some(err) = notices.save_error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err).color(palette.status_error).size(12.0));
+                    }
+                    if self.unsaved_warning {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(tr(
+                                en,
+                                "当前有未保存的布局改动，请点击「保存并锁定」或「撤销变更」。",
+                                "Unsaved changes: click Save & Lock or Revert All.",
+                            ))
+                            .color(palette.status_warn)
+                            .size(12.0),
+                        );
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            // --- 底部操作栏（始终固定可见）---
+            ui.horizontal(|ui| {
+                let revert = ui.add_enabled(
+                    self.is_dirty(),
+                    egui::Button::new(tr(en, "撤销变更", "Revert")),
+                );
+                if revert.clicked() {
+                    self.draft = self.original.clone();
+                    self.unsaved_warning = false;
                 }
 
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
+                if ui.button(tr(en, "功能设置…", "Settings…")).clicked() {
+                    action = EditAction::OpenSettings;
+                }
 
-                // --- 底部操作栏 ---
-                ui.horizontal(|ui| {
-                    let revert = ui.add_enabled(
-                        self.is_dirty(),
-                        egui::Button::new(tr(en, "撤销所有变更", "Revert All")),
-                    );
-                    if revert.clicked() {
-                        self.draft = self.original.clone();
-                        self.unsaved_warning = false;
+                if notices.tray_error.is_some()
+                    && ui.button(tr(en, "退出程序", "Quit")).clicked()
+                {
+                    action = EditAction::Quit;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let save_btn = egui::Button::new(
+                        RichText::new(tr(en, "保存并锁定", "Save & Lock"))
+                            .color(palette.save_btn_text)
+                            .strong(),
+                    )
+                    .fill(palette.save_btn_bg);
+                    if ui.add(save_btn).clicked() {
+                        action = EditAction::SaveAndLock(self.draft.clone());
                     }
-
-                    if ui.button(tr(en, "功能设置…", "Settings…")).clicked() {
-                        action = EditAction::OpenSettings;
+                    if !self.is_dirty() && ui.button(tr(en, "关闭", "Close")).clicked() {
+                        action = EditAction::DiscardAndLock;
                     }
-
-                    if notices.tray_error.is_some()
-                        && ui.button(tr(en, "退出程序", "Quit")).clicked()
-                    {
-                        action = EditAction::Quit;
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let save_btn = egui::Button::new(
-                            RichText::new(tr(en, "保存并锁定", "Save & Lock"))
-                                .color(TEXT_PRIMARY)
-                                .strong(),
-                        )
-                        .fill(Color32::from_rgb(48, 118, 72));
-                        if ui.add(save_btn).clicked() {
-                            action = EditAction::SaveAndLock(self.draft.clone());
-                        }
-                        if !self.is_dirty() && ui.button(tr(en, "关闭", "Close")).clicked() {
-                            action = EditAction::DiscardAndLock;
-                        }
-                    });
                 });
             });
+        });
 
         action
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_widget_group(
+        &mut self,
+        ui: &mut egui::Ui,
+        grid_id: &str,
+        title: &str,
+        ids: &[WidgetId],
+        palette: &PanelPalette,
+        en: bool,
+        batch_style_buttons: bool,
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(title)
+                    .color(palette.text_muted)
+                    .strong()
+                    .size(11.5),
+            );
+            if batch_style_buttons {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(RichText::new(tr(en, "全切方格", "All Tiles")).size(11.5))
+                        .clicked()
+                    {
+                        let layout = self.draft.current_layout_mut();
+                        for &id in ids {
+                            layout.get_mut(id).style = WidgetStyle::Tile;
+                        }
+                    }
+                    if ui
+                        .button(RichText::new(tr(en, "全切计时条", "All Bars")).size(11.5))
+                        .clicked()
+                    {
+                        let layout = self.draft.current_layout_mut();
+                        for &id in ids {
+                            layout.get_mut(id).style = WidgetStyle::Bar;
+                        }
+                    }
+                });
+            }
+        });
+
+        egui::Grid::new(grid_id)
+            .num_columns(2)
+            .min_col_width(172.0)
+            .spacing([8.0, 3.0])
+            .show(ui, |ui| {
+                for (idx, &id) in ids.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let (style, enabled_mut) = {
+                            let w = self.draft.current_layout_mut().get_mut(id);
+                            (w.style, &mut w.enabled)
+                        };
+                        ui.checkbox(enabled_mut, "");
+                        let selected = self.selected == id;
+                        let tag = if id.supports_tile_style() {
+                            match style {
+                                WidgetStyle::Tile => tr(en, " [格]", " [T]"),
+                                _ => tr(en, " [条]", " [B]"),
+                            }
+                        } else {
+                            ""
+                        };
+                        let label = format!("{}{tag}", id.label(en));
+                        if ui.selectable_label(selected, label).clicked() {
+                            self.selected = id;
+                        }
+                    });
+                    if idx % 2 == 1 {
+                        ui.end_row();
+                    }
+                }
+            });
     }
 }
 

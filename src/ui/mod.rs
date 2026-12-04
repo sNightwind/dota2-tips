@@ -54,7 +54,8 @@ pub fn run(bind: String, token: String) -> Result<(), String> {
         options,
         Box::new(move |cc| {
             theme::install_fonts(&cc.egui_ctx);
-            theme::apply_style(&cc.egui_ctx);
+            let initial_theme = theme::UiTheme::from_config(&config.theme);
+            theme::apply_style(&cc.egui_ctx, initial_theme);
 
             let server_live = Arc::clone(&live);
             let server_err = Arc::clone(&listen_error);
@@ -152,6 +153,7 @@ struct TipsApp {
     first_run_tip: bool,
     applied_canvas_size: Option<egui::Vec2>,
     applied_passthrough: Option<bool>,
+    applied_theme: Option<theme::UiTheme>,
     save_error: Option<String>,
     started_at: Instant,
 }
@@ -176,6 +178,7 @@ impl TipsApp {
         } else {
             None
         };
+        let applied_theme = Some(theme::UiTheme::from_config(&config.theme));
         Self {
             config,
             path,
@@ -191,8 +194,17 @@ impl TipsApp {
             first_run_tip: start_in_edit,
             applied_canvas_size: None,
             applied_passthrough: None,
+            applied_theme,
             save_error: None,
             started_at: Instant::now(),
+        }
+    }
+
+    fn sync_theme(&mut self, ctx: &egui::Context) {
+        let target = theme::UiTheme::from_config(&self.config.theme);
+        if self.applied_theme != Some(target) {
+            self.applied_theme = Some(target);
+            theme::apply_style(ctx, target);
         }
     }
 
@@ -304,6 +316,7 @@ impl eframe::App for TipsApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_theme(ctx);
         self.sync_fullscreen_canvas(ctx);
         self.settings_panel.poll_setup(self.config.setup_account_id);
         self.handle_tray_actions(ctx);
@@ -406,6 +419,7 @@ impl eframe::App for TipsApp {
                 &data,
                 en,
                 editing,
+                show_tenths,
                 time_sec,
             )
         } else {
@@ -413,6 +427,7 @@ impl eframe::App for TipsApp {
         };
 
         // 覆盖交互层：HUD 编辑模式或独立设置窗口
+        let current_theme = theme::UiTheme::from_config(&self.config.theme);
         match self.mode {
             UiMode::Locked => {}
             UiMode::EditHud => {
@@ -425,7 +440,15 @@ impl eframe::App for TipsApp {
                     tray_error: tray_err.as_deref(),
                 };
                 let action = if let Some(edit) = &mut self.edit_state {
-                    edit.show(ui, screen, &widget_rects, en, &notices)
+                    edit.show(
+                        ui,
+                        screen,
+                        &widget_rects,
+                        &self.config.bars,
+                        current_theme,
+                        en,
+                        &notices,
+                    )
                 } else {
                     EditAction::None
                 };
@@ -443,6 +466,14 @@ impl eframe::App for TipsApp {
                     }
                     EditAction::OpenSettings => {
                         self.enter_settings(ui.ctx(), true);
+                    }
+                    EditAction::SetTheme(new_theme) => {
+                        self.config.theme = match new_theme {
+                            theme::UiTheme::Light => "light".to_string(),
+                            theme::UiTheme::Dark => "dark".to_string(),
+                        };
+                        self.sync_theme(ui.ctx());
+                        let _ = self.persist();
                     }
                     EditAction::Quit => {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -462,6 +493,7 @@ impl eframe::App for TipsApp {
                 match action {
                     SettingsAction::None => {}
                     SettingsAction::ConfigChanged => {
+                        self.sync_theme(ui.ctx());
                         let _ = self.persist();
                     }
                     SettingsAction::OpenEditHud => {

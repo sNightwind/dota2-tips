@@ -14,6 +14,8 @@ pub struct Config {
     #[serde(default = "previous_schema")]
     pub schema: u32,
     pub language: String,
+    /// 设置与编辑面板主题：dark 或 light。
+    pub theme: String,
     pub hero_name: String,
     /// 计时进度条剩余低于该秒数时变预警色。0 表示关闭。道具冷却保持蓝色。
     pub warn_under_sec: u32,
@@ -74,19 +76,76 @@ pub struct Rules {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WidgetId {
-    Timers,
+    // 7 个独立地图计时
+    TimerCamp,
+    TimerStack,
+    TimerBounty,
+    TimerWater,
+    TimerPower,
+    TimerLotus,
+    TimerWisdom,
+    // 8 个独立道具冷却槽位
+    ItemSlot0,
+    ItemSlot1,
+    ItemSlot2,
+    ItemSlot3,
+    ItemSlot4,
+    ItemSlot5,
+    ItemTeleport,
+    ItemNeutral,
+    // 预警、敌方小地图与待机角标
     Alerts,
-    Items,
     EnemiesVisible,
     EnemiesMissing,
     IdleBadge,
 }
 
 impl WidgetId {
-    pub const ALL: [WidgetId; 6] = [
-        WidgetId::Timers,
+    pub const TIMERS: [WidgetId; 7] = [
+        WidgetId::TimerCamp,
+        WidgetId::TimerStack,
+        WidgetId::TimerBounty,
+        WidgetId::TimerWater,
+        WidgetId::TimerPower,
+        WidgetId::TimerLotus,
+        WidgetId::TimerWisdom,
+    ];
+
+    pub const ITEMS: [WidgetId; 8] = [
+        WidgetId::ItemSlot0,
+        WidgetId::ItemSlot1,
+        WidgetId::ItemSlot2,
+        WidgetId::ItemSlot3,
+        WidgetId::ItemSlot4,
+        WidgetId::ItemSlot5,
+        WidgetId::ItemTeleport,
+        WidgetId::ItemNeutral,
+    ];
+
+    pub const OTHERS: [WidgetId; 4] = [
         WidgetId::Alerts,
-        WidgetId::Items,
+        WidgetId::EnemiesVisible,
+        WidgetId::EnemiesMissing,
+        WidgetId::IdleBadge,
+    ];
+
+    pub const ALL: [WidgetId; 19] = [
+        WidgetId::TimerCamp,
+        WidgetId::TimerStack,
+        WidgetId::TimerBounty,
+        WidgetId::TimerWater,
+        WidgetId::TimerPower,
+        WidgetId::TimerLotus,
+        WidgetId::TimerWisdom,
+        WidgetId::ItemSlot0,
+        WidgetId::ItemSlot1,
+        WidgetId::ItemSlot2,
+        WidgetId::ItemSlot3,
+        WidgetId::ItemSlot4,
+        WidgetId::ItemSlot5,
+        WidgetId::ItemTeleport,
+        WidgetId::ItemNeutral,
+        WidgetId::Alerts,
         WidgetId::EnemiesVisible,
         WidgetId::EnemiesMissing,
         WidgetId::IdleBadge,
@@ -94,12 +153,38 @@ impl WidgetId {
 
     pub fn label(self, en: bool) -> &'static str {
         match (self, en) {
-            (Self::Timers, false) => "地图计时",
-            (Self::Timers, true) => "Map Timers",
+            (Self::TimerCamp, false) => "野怪刷新",
+            (Self::TimerCamp, true) => "Neutral Camps",
+            (Self::TimerStack, false) => "拉野窗口",
+            (Self::TimerStack, true) => "Stack Window",
+            (Self::TimerBounty, false) => "野区赏金",
+            (Self::TimerBounty, true) => "Jungle Bounty",
+            (Self::TimerWater, false) => "中路圣水",
+            (Self::TimerWater, true) => "Water Rune",
+            (Self::TimerPower, false) => "中路神符",
+            (Self::TimerPower, true) => "Power Rune",
+            (Self::TimerLotus, false) => "莲花池",
+            (Self::TimerLotus, true) => "Lotus Pool",
+            (Self::TimerWisdom, false) => "智慧神龛",
+            (Self::TimerWisdom, true) => "Wisdom Shrine",
+            (Self::ItemSlot0, false) => "物品栏 1",
+            (Self::ItemSlot0, true) => "Item Slot 1",
+            (Self::ItemSlot1, false) => "物品栏 2",
+            (Self::ItemSlot1, true) => "Item Slot 2",
+            (Self::ItemSlot2, false) => "物品栏 3",
+            (Self::ItemSlot2, true) => "Item Slot 3",
+            (Self::ItemSlot3, false) => "物品栏 4",
+            (Self::ItemSlot3, true) => "Item Slot 4",
+            (Self::ItemSlot4, false) => "物品栏 5",
+            (Self::ItemSlot4, true) => "Item Slot 5",
+            (Self::ItemSlot5, false) => "物品栏 6",
+            (Self::ItemSlot5, true) => "Item Slot 6",
+            (Self::ItemTeleport, false) => "回城卷轴",
+            (Self::ItemTeleport, true) => "TP Scroll",
+            (Self::ItemNeutral, false) => "中立装备",
+            (Self::ItemNeutral, true) => "Neutral Item",
             (Self::Alerts, false) => "关键预警强调",
             (Self::Alerts, true) => "Critical Alerts",
-            (Self::Items, false) => "道具冷却",
-            (Self::Items, true) => "Item Cooldowns",
             (Self::EnemiesVisible, false) => "敌方已出现",
             (Self::EnemiesVisible, true) => "Visible Enemies",
             (Self::EnemiesMissing, false) => "敌方未出现",
@@ -109,8 +194,29 @@ impl WidgetId {
         }
     }
 
+    pub fn is_single_entity(self) -> bool {
+        matches!(
+            self,
+            Self::TimerCamp
+                | Self::TimerStack
+                | Self::TimerBounty
+                | Self::TimerWater
+                | Self::TimerPower
+                | Self::TimerLotus
+                | Self::TimerWisdom
+                | Self::ItemSlot0
+                | Self::ItemSlot1
+                | Self::ItemSlot2
+                | Self::ItemSlot3
+                | Self::ItemSlot4
+                | Self::ItemSlot5
+                | Self::ItemTeleport
+                | Self::ItemNeutral
+        )
+    }
+
     pub fn supports_tile_style(self) -> bool {
-        matches!(self, Self::Timers | Self::Items)
+        self.is_single_entity() || matches!(self, Self::Alerts | Self::EnemiesMissing)
     }
 
     pub fn supports_row_style(self) -> bool {
@@ -118,7 +224,19 @@ impl WidgetId {
     }
 
     pub fn supports_sort(self) -> bool {
-        matches!(self, Self::Timers | Self::Alerts | Self::Items)
+        matches!(self, Self::Alerts)
+    }
+
+    pub fn supports_grow_up(self) -> bool {
+        matches!(self, Self::Alerts | Self::EnemiesMissing)
+    }
+
+    pub fn is_feature_enabled(self, bars: &Bars) -> bool {
+        match self {
+            Self::EnemiesVisible => bars.enemies.visible,
+            Self::EnemiesMissing => bars.enemies.missing,
+            _ => true,
+        }
     }
 }
 
@@ -155,7 +273,7 @@ impl Default for WidgetLayout {
             enabled: true,
             x: 0.02,
             y: 0.16,
-            width: 248.0,
+            width: 224.0,
             bar_height: 22.0,
             tile_size: 54.0,
             scale: 1.0,
@@ -168,12 +286,61 @@ impl Default for WidgetLayout {
     }
 }
 
+impl WidgetLayout {
+    fn single_timer(x: f32, y: f32, style: WidgetStyle) -> Self {
+        Self {
+            enabled: true,
+            x,
+            y,
+            width: 224.0,
+            bar_height: 22.0,
+            tile_size: 56.0,
+            scale: 1.0,
+            opacity: 0.92,
+            style,
+            grow_up: false,
+            sort_by_remaining: false,
+            spacing: 3.0,
+        }
+    }
+
+    fn single_item(x: f32, y: f32, style: WidgetStyle, tile_size: f32) -> Self {
+        Self {
+            enabled: true,
+            x,
+            y,
+            width: 190.0,
+            bar_height: 22.0,
+            tile_size,
+            scale: 1.0,
+            opacity: 0.92,
+            style,
+            grow_up: false,
+            sort_by_remaining: false,
+            spacing: 3.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HudLayout {
-    pub timers: WidgetLayout,
+    pub timer_camp: WidgetLayout,
+    pub timer_stack: WidgetLayout,
+    pub timer_bounty: WidgetLayout,
+    pub timer_water: WidgetLayout,
+    pub timer_power: WidgetLayout,
+    pub timer_lotus: WidgetLayout,
+    pub timer_wisdom: WidgetLayout,
+    pub item_slot0: WidgetLayout,
+    pub item_slot1: WidgetLayout,
+    pub item_slot2: WidgetLayout,
+    pub item_slot3: WidgetLayout,
+    pub item_slot4: WidgetLayout,
+    pub item_slot5: WidgetLayout,
+    pub item_teleport: WidgetLayout,
+    pub item_neutral: WidgetLayout,
     pub alerts: WidgetLayout,
-    pub items: WidgetLayout,
     pub enemies_visible: WidgetLayout,
     pub enemies_missing: WidgetLayout,
     pub idle_badge: WidgetLayout,
@@ -188,24 +355,25 @@ impl Default for HudLayout {
 impl HudLayout {
     pub fn standard_preset() -> Self {
         Self {
-            timers: WidgetLayout {
-                enabled: true,
-                x: 0.016,
-                y: 0.15,
-                width: 252.0,
-                bar_height: 22.0,
-                tile_size: 56.0,
-                scale: 1.0,
-                opacity: 0.92,
-                style: WidgetStyle::Bar,
-                grow_up: false,
-                sort_by_remaining: true,
-                spacing: 3.0,
-            },
+            timer_camp: WidgetLayout::single_timer(0.016, 0.120, WidgetStyle::Bar),
+            timer_stack: WidgetLayout::single_timer(0.016, 0.148, WidgetStyle::Bar),
+            timer_bounty: WidgetLayout::single_timer(0.016, 0.176, WidgetStyle::Bar),
+            timer_water: WidgetLayout::single_timer(0.016, 0.204, WidgetStyle::Bar),
+            timer_power: WidgetLayout::single_timer(0.016, 0.232, WidgetStyle::Bar),
+            timer_lotus: WidgetLayout::single_timer(0.016, 0.260, WidgetStyle::Bar),
+            timer_wisdom: WidgetLayout::single_timer(0.016, 0.288, WidgetStyle::Bar),
+            item_slot0: WidgetLayout::single_item(0.368, 0.740, WidgetStyle::Tile, 54.0),
+            item_slot1: WidgetLayout::single_item(0.402, 0.740, WidgetStyle::Tile, 54.0),
+            item_slot2: WidgetLayout::single_item(0.436, 0.740, WidgetStyle::Tile, 54.0),
+            item_slot3: WidgetLayout::single_item(0.470, 0.740, WidgetStyle::Tile, 54.0),
+            item_slot4: WidgetLayout::single_item(0.504, 0.740, WidgetStyle::Tile, 54.0),
+            item_slot5: WidgetLayout::single_item(0.538, 0.740, WidgetStyle::Tile, 54.0),
+            item_teleport: WidgetLayout::single_item(0.578, 0.740, WidgetStyle::Tile, 54.0),
+            item_neutral: WidgetLayout::single_item(0.612, 0.740, WidgetStyle::Tile, 54.0),
             alerts: WidgetLayout {
                 enabled: true,
-                x: 0.37,
-                y: 0.22,
+                x: 0.370,
+                y: 0.180,
                 width: 320.0,
                 bar_height: 28.0,
                 tile_size: 62.0,
@@ -216,25 +384,11 @@ impl HudLayout {
                 sort_by_remaining: true,
                 spacing: 4.0,
             },
-            items: WidgetLayout {
-                enabled: true,
-                x: 0.36,
-                y: 0.72,
-                width: 240.0,
-                bar_height: 22.0,
-                tile_size: 54.0,
-                scale: 1.0,
-                opacity: 0.92,
-                style: WidgetStyle::Tile,
-                grow_up: false,
-                sort_by_remaining: true,
-                spacing: 5.0,
-            },
             enemies_visible: WidgetLayout {
                 enabled: true,
                 x: 0.016,
-                y: 0.44,
-                width: 252.0,
+                y: 0.360,
+                width: 236.0,
                 bar_height: 22.0,
                 tile_size: 52.0,
                 scale: 1.0,
@@ -247,10 +401,10 @@ impl HudLayout {
             enemies_missing: WidgetLayout {
                 enabled: true,
                 x: 0.016,
-                y: 0.54,
-                width: 252.0,
+                y: 0.460,
+                width: 236.0,
                 bar_height: 22.0,
-                tile_size: 52.0,
+                tile_size: 54.0,
                 scale: 1.0,
                 opacity: 0.92,
                 style: WidgetStyle::Bar,
@@ -277,23 +431,46 @@ impl HudLayout {
 
     pub fn compact_preset() -> Self {
         let mut layout = Self::standard_preset();
-        layout.timers.style = WidgetStyle::Tile;
-        layout.timers.tile_size = 56.0;
-        layout.timers.width = 250.0;
-        layout.timers.spacing = 5.0;
+        layout.timer_camp = WidgetLayout::single_timer(0.016, 0.120, WidgetStyle::Tile);
+        layout.timer_stack = WidgetLayout::single_timer(0.052, 0.120, WidgetStyle::Tile);
+        layout.timer_bounty = WidgetLayout::single_timer(0.088, 0.120, WidgetStyle::Tile);
+        layout.timer_water = WidgetLayout::single_timer(0.124, 0.120, WidgetStyle::Tile);
+        layout.timer_power = WidgetLayout::single_timer(0.016, 0.184, WidgetStyle::Tile);
+        layout.timer_lotus = WidgetLayout::single_timer(0.052, 0.184, WidgetStyle::Tile);
+        layout.timer_wisdom = WidgetLayout::single_timer(0.088, 0.184, WidgetStyle::Tile);
+        layout.item_slot0 = WidgetLayout::single_item(0.382, 0.750, WidgetStyle::Tile, 48.0);
+        layout.item_slot1 = WidgetLayout::single_item(0.412, 0.750, WidgetStyle::Tile, 48.0);
+        layout.item_slot2 = WidgetLayout::single_item(0.442, 0.750, WidgetStyle::Tile, 48.0);
+        layout.item_slot3 = WidgetLayout::single_item(0.472, 0.750, WidgetStyle::Tile, 48.0);
+        layout.item_slot4 = WidgetLayout::single_item(0.502, 0.750, WidgetStyle::Tile, 48.0);
+        layout.item_slot5 = WidgetLayout::single_item(0.532, 0.750, WidgetStyle::Tile, 48.0);
+        layout.item_teleport = WidgetLayout::single_item(0.568, 0.750, WidgetStyle::Tile, 48.0);
+        layout.item_neutral = WidgetLayout::single_item(0.598, 0.750, WidgetStyle::Tile, 48.0);
         layout.alerts.width = 280.0;
         layout.alerts.bar_height = 26.0;
-        layout.items.tile_size = 48.0;
-        layout.enemies_visible.y = 0.36;
-        layout.enemies_missing.y = 0.45;
+        layout.enemies_visible.y = 0.280;
+        layout.enemies_missing.y = 0.370;
         layout
     }
 
     pub fn get(&self, id: WidgetId) -> &WidgetLayout {
         match id {
-            WidgetId::Timers => &self.timers,
+            WidgetId::TimerCamp => &self.timer_camp,
+            WidgetId::TimerStack => &self.timer_stack,
+            WidgetId::TimerBounty => &self.timer_bounty,
+            WidgetId::TimerWater => &self.timer_water,
+            WidgetId::TimerPower => &self.timer_power,
+            WidgetId::TimerLotus => &self.timer_lotus,
+            WidgetId::TimerWisdom => &self.timer_wisdom,
+            WidgetId::ItemSlot0 => &self.item_slot0,
+            WidgetId::ItemSlot1 => &self.item_slot1,
+            WidgetId::ItemSlot2 => &self.item_slot2,
+            WidgetId::ItemSlot3 => &self.item_slot3,
+            WidgetId::ItemSlot4 => &self.item_slot4,
+            WidgetId::ItemSlot5 => &self.item_slot5,
+            WidgetId::ItemTeleport => &self.item_teleport,
+            WidgetId::ItemNeutral => &self.item_neutral,
             WidgetId::Alerts => &self.alerts,
-            WidgetId::Items => &self.items,
             WidgetId::EnemiesVisible => &self.enemies_visible,
             WidgetId::EnemiesMissing => &self.enemies_missing,
             WidgetId::IdleBadge => &self.idle_badge,
@@ -302,9 +479,22 @@ impl HudLayout {
 
     pub fn get_mut(&mut self, id: WidgetId) -> &mut WidgetLayout {
         match id {
-            WidgetId::Timers => &mut self.timers,
+            WidgetId::TimerCamp => &mut self.timer_camp,
+            WidgetId::TimerStack => &mut self.timer_stack,
+            WidgetId::TimerBounty => &mut self.timer_bounty,
+            WidgetId::TimerWater => &mut self.timer_water,
+            WidgetId::TimerPower => &mut self.timer_power,
+            WidgetId::TimerLotus => &mut self.timer_lotus,
+            WidgetId::TimerWisdom => &mut self.timer_wisdom,
+            WidgetId::ItemSlot0 => &mut self.item_slot0,
+            WidgetId::ItemSlot1 => &mut self.item_slot1,
+            WidgetId::ItemSlot2 => &mut self.item_slot2,
+            WidgetId::ItemSlot3 => &mut self.item_slot3,
+            WidgetId::ItemSlot4 => &mut self.item_slot4,
+            WidgetId::ItemSlot5 => &mut self.item_slot5,
+            WidgetId::ItemTeleport => &mut self.item_teleport,
+            WidgetId::ItemNeutral => &mut self.item_neutral,
             WidgetId::Alerts => &mut self.alerts,
-            WidgetId::Items => &mut self.items,
             WidgetId::EnemiesVisible => &mut self.enemies_visible,
             WidgetId::EnemiesMissing => &mut self.enemies_missing,
             WidgetId::IdleBadge => &mut self.idle_badge,
@@ -315,8 +505,15 @@ impl HudLayout {
         for id in WidgetId::ALL {
             let widget = self.get_mut(id);
             widget.x = widget.x.clamp(0.0, 0.98);
-            let max_y = if widget.grow_up { 1.0 } else { 0.98 };
+            let max_y = if id.supports_grow_up() && widget.grow_up {
+                1.0
+            } else {
+                0.98
+            };
             widget.y = widget.y.clamp(0.0, max_y);
+            if !id.supports_grow_up() {
+                widget.grow_up = false;
+            }
             widget.width = widget.width.clamp(120.0, 640.0);
             widget.bar_height = widget.bar_height.clamp(16.0, 48.0);
             widget.tile_size = widget.tile_size.clamp(38.0, 96.0);
@@ -430,6 +627,7 @@ impl Default for Config {
         Self {
             schema: CURRENT_SCHEMA,
             language: "zh".to_string(),
+            theme: "dark".to_string(),
             hero_name: "full".to_string(),
             warn_under_sec: 10,
             setup_account_id: None,
@@ -508,6 +706,10 @@ impl Config {
         self.language == "en"
     }
 
+    pub fn theme_is_light(&self) -> bool {
+        self.theme == "light"
+    }
+
     pub fn hero_name_is_short(&self) -> bool {
         self.hero_name == "short"
     }
@@ -517,7 +719,7 @@ impl Config {
     }
 }
 
-const CURRENT_SCHEMA: u32 = 5;
+const CURRENT_SCHEMA: u32 = 6;
 
 pub fn beside_exe() -> PathBuf {
     std::env::current_exe()
@@ -553,6 +755,9 @@ pub fn normalize(config: &mut Config) {
     if config.language != "en" {
         config.language = "zh".to_string();
     }
+    if config.theme != "light" {
+        config.theme = "dark".to_string();
+    }
     if !matches!(config.hero_name.as_str(), "full" | "short" | "both") {
         config.hero_name = "full".to_string();
     }
@@ -574,6 +779,15 @@ pub fn normalize(config: &mut Config) {
     config.rules.power_interval_sec = config.rules.power_interval_sec.max(1);
     config.rules.lotus_interval_sec = config.rules.lotus_interval_sec.max(1);
     config.rules.wisdom_interval_sec = config.rules.wisdom_interval_sec.max(1);
+    // 计时与道具冷却的显隐统一由 HUD 编辑模式的各独立框体控制，此处确保数据源全部开启
+    config.bars.camp.enabled = true;
+    config.bars.stack.enabled = true;
+    config.bars.bounty.enabled = true;
+    config.bars.water.enabled = true;
+    config.bars.power.enabled = true;
+    config.bars.lotus.enabled = true;
+    config.bars.wisdom.enabled = true;
+    config.bars.items.enabled = true;
     if config.schema < 2 {
         config.rules.bounty_first_sec = 0;
         config.rules.bounty_interval_sec = 240;
@@ -588,7 +802,7 @@ pub fn normalize(config: &mut Config) {
         config.rules.wisdom_first_sec = 420;
         config.rules.wisdom_interval_sec = 420;
     }
-    if config.schema < 5 {
+    if config.schema < 6 {
         config.hud = HudConfig::default();
     }
     config.hud.normalize();
@@ -606,7 +820,7 @@ fn render(config: &Config) -> Result<String, String> {
 pub fn save(path: &Path, config: &Config) -> Result<(), String> {
     let body = render(config)?;
     let text = format!(
-        "# dota2-tips 玩家配置。HUD 编辑模式与设置界面会写回这个文件。\n# language: zh 或 en。hero_name: full、short 或 both。\n# warn_under_sec: 计时条剩余低于该秒数时进入预警态。0 表示关闭。道具冷却保持蓝色。\n# 7.42：野区赏金 0:00 起每 240 秒；中路圣水 120 与 240 秒；中路神符 360 秒起每 120 秒。\n# 莲花池 180 秒起每 180 秒一朵；智慧神龛 420 秒起每 420 秒激活一次。\n\n{body}"
+        "# dota2-tips 玩家配置。HUD 编辑模式与设置界面会写回这个文件。\n# language: zh 或 en。theme: dark 或 light。hero_name: full、short 或 both。\n# warn_under_sec: 计时条剩余低于该秒数时进入预警态。0 表示关闭。道具冷却保持蓝色。\n# 7.42：野区赏金 0:00 起每 240 秒；中路圣水 120 与 240 秒；中路神符 360 秒起每 120 秒。\n# 莲花池 180 秒起每 180 秒一朵；智慧神龛 420 秒起每 420 秒激活一次。\n\n{body}"
     );
     write_atomic(path, text.as_bytes()).map_err(|error| format!("无法写入配置：{error}"))
 }
@@ -708,22 +922,68 @@ mod tests {
 
     #[test]
     fn hud_layout_clamps_invalid_values() {
-        let mut config = Config::default();
+        let mut config = Config {
+            theme: "unknown".to_string(),
+            ..Default::default()
+        };
         config.hud.grid_size = 2.0;
-        let timers = config.hud.current_layout_mut().get_mut(WidgetId::Timers);
-        timers.x = -0.5;
-        timers.y = 2.0;
-        timers.scale = 9.0;
-        timers.opacity = 0.01;
-        timers.style = WidgetStyle::Row;
+        let camp = config
+            .hud
+            .current_layout_mut()
+            .get_mut(WidgetId::TimerCamp);
+        camp.x = -0.5;
+        camp.y = 2.0;
+        camp.scale = 9.0;
+        camp.opacity = 0.01;
+        camp.style = WidgetStyle::Row;
+        let slot0 = config
+            .hud
+            .current_layout_mut()
+            .get_mut(WidgetId::ItemSlot0);
+        slot0.style = WidgetStyle::Bar;
         normalize(&mut config);
+        assert_eq!(config.theme, "dark");
         assert!((config.hud.grid_size - 12.0).abs() < 0.001);
-        let timers = config.hud.current_layout().get(WidgetId::Timers);
-        assert!((timers.x - 0.0).abs() < 0.001);
-        assert!((timers.y - 0.98).abs() < 0.001);
-        assert!((timers.scale - 2.0).abs() < 0.001);
-        assert!((timers.opacity - 0.25).abs() < 0.001);
-        assert_eq!(timers.style, WidgetStyle::Bar);
+        let camp = config.hud.current_layout().get(WidgetId::TimerCamp);
+        assert!((camp.x - 0.0).abs() < 0.001);
+        assert!((camp.y - 0.98).abs() < 0.001);
+        assert!((camp.scale - 2.0).abs() < 0.001);
+        assert!((camp.opacity - 0.25).abs() < 0.001);
+        assert_eq!(camp.style, WidgetStyle::Bar);
+        assert_eq!(
+            config.hud.current_layout().get(WidgetId::ItemSlot0).style,
+            WidgetStyle::Bar
+        );
+    }
+
+    #[test]
+    fn theme_and_individual_timer_styles_persist() {
+        let mut config = Config {
+            theme: "light".to_string(),
+            ..Default::default()
+        };
+        config
+            .hud
+            .current_layout_mut()
+            .get_mut(WidgetId::TimerPower)
+            .style = WidgetStyle::Tile;
+        config
+            .hud
+            .current_layout_mut()
+            .get_mut(WidgetId::ItemTeleport)
+            .style = WidgetStyle::Bar;
+        let text = toml::to_string_pretty(&config).unwrap();
+        let mut loaded: Config = toml::from_str(&text).unwrap();
+        normalize(&mut loaded);
+        assert!(loaded.theme_is_light());
+        assert_eq!(
+            loaded.hud.current_layout().get(WidgetId::TimerPower).style,
+            WidgetStyle::Tile
+        );
+        assert_eq!(
+            loaded.hud.current_layout().get(WidgetId::ItemTeleport).style,
+            WidgetStyle::Bar
+        );
     }
 
     #[test]
@@ -736,7 +996,7 @@ mod tests {
         let loaded: Config = toml::from_str(&text).unwrap();
         assert_eq!(loaded.setup_account_id, Some(12345678));
 
-        let without: Config = toml::from_str("schema = 5\n").unwrap();
+        let without: Config = toml::from_str("schema = 6\n").unwrap();
         assert_eq!(without.setup_account_id, None);
     }
 }
