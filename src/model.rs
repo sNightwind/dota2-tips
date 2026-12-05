@@ -105,6 +105,8 @@ pub struct Live {
     pub seen_payload: bool,
     pub last_live_packet: Option<Instant>,
     pub in_match: bool,
+    /// 活动图、自定义游戏、英雄演示等没有标准野怪/神符节奏，确认后不再显示 HUD。
+    map_blocked: bool,
     pub clock: Option<Clock>,
     pub visible: Vec<String>,
     pub missing: Vec<MissingHero>,
@@ -113,7 +115,7 @@ pub struct Live {
 
 impl Live {
     pub fn showing_match(&self) -> bool {
-        if !self.in_match {
+        if !self.in_match || self.map_blocked {
             return false;
         }
         let limit = if self.clock.as_ref().is_some_and(|clock| clock.paused) {
@@ -128,6 +130,7 @@ impl Live {
         self.seen_payload = true;
         let was_paused = self.clock.as_ref().is_some_and(|clock| clock.paused);
         if let Some(map) = value.get("map").filter(|map| map.is_object()) {
+            self.note_map_rules(map);
             if let Some(clock) = map.get("clock_time").and_then(Value::as_f64) {
                 let paused = read_paused(map, was_paused);
                 let previous = self.clock.as_ref().map(|clock| clock.game_now());
@@ -139,7 +142,10 @@ impl Live {
                 }
                 self.note_clock(clock, paused);
             }
-            if let Some(state) = map.get("game_state").and_then(Value::as_str) {
+            // 胜负已分或当前不是匹配地图时立刻收起，不再等 POST_GAME 或心跳超时。
+            if self.map_blocked || match_decided(map) {
+                self.in_match = false;
+            } else if let Some(state) = map.get("game_state").and_then(Value::as_str) {
                 let live_now = is_live_match(state);
                 if live_now != self.in_match {
                     self.visible.clear();
@@ -151,6 +157,9 @@ impl Live {
                     self.last_live_packet = Some(Instant::now());
                 }
             }
+        }
+        if player_left_match(value) {
+            self.in_match = false;
         }
         if !self.in_match {
             self.visible.clear();
@@ -169,6 +178,13 @@ impl Live {
         if let Some(items) = value.get("items").filter(|value| value.is_object()) {
             let previous = std::mem::take(&mut self.items);
             self.items = item_cooldowns(items, &previous, was_paused);
+        }
+    }
+
+    /// 只认默认地图上的匹配/房间对局。活动图、街机和英雄演示没有这套刷新节奏。
+    fn note_map_rules(&mut self, map: &Value) {
+        if let Some(allowed) = map_supports_timers(map) {
+            self.map_blocked = !allowed;
         }
     }
 
@@ -229,6 +245,39 @@ pub fn is_live_match(state: &str) -> bool {
         state,
         "DOTA_GAMERULES_STATE_PRE_GAME" | "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"
     )
+}
+
+/// GSI 不提供 game_mode。匹配对局的地图名是 `dota` / `start`，且 `customgamename` 为空。
+fn map_supports_timers(map: &Value) -> Option<bool> {
+    if let Some(custom) = map.get("customgamename").and_then(Value::as_str)
+        && !custom.trim().is_empty()
+    {
+        return Some(false);
+    }
+    let name = map.get("name").and_then(Value::as_str)?;
+    Some(matches!(
+        name,
+        "dota" | "start" | "dota_tournament"
+    ))
+}
+
+fn match_decided(map: &Value) -> bool {
+    let Some(win) = map.get("win_team") else {
+        return false;
+    };
+    if let Some(team) = win.as_str() {
+        let team = team.trim();
+        return !team.is_empty() && !team.eq_ignore_ascii_case("none") && team != "0";
+    }
+    win.as_i64().is_some_and(|team| team == 2 || team == 3)
+        || win.as_f64().is_some_and(|team| team == 2.0 || team == 3.0)
+}
+
+fn player_left_match(value: &Value) -> bool {
+    value
+        .pointer("/player/activity")
+        .and_then(Value::as_str)
+        .is_some_and(|activity| matches!(activity, "menu" | "textinput"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -549,6 +598,77 @@ mod tests {
         }));
         assert!(!live.showing_match());
         assert!(live.visible.is_empty());
+    }
+
+    #[test]
+    fn win_team_hides_the_hud_before_post_game() {
+        let mut live = Live::default();
+        live.apply(&json!({
+            "map": {
+                "name": "dota",
+                "customgamename": "",
+                "clock_time": 1800,
+                "game_state": "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS",
+                "win_team": "none"
+            }
+        }));
+        assert!(live.showing_match());
+        live.apply(&json!({
+            "map": {
+                "name": "dota",
+                "clock_time": 1801,
+                "game_state": "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS",
+                "win_team": "dire"
+            }
+        }));
+        assert!(!live.showing_match());
+        assert!(live.items.is_empty());
+    }
+
+    #[test]
+    fn returning_to_menu_hides_the_hud_immediately() {
+        let mut live = Live::default();
+        live.apply(&json!({
+            "map": {"name": "start", "clock_time": 90, "game_state": "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"},
+            "player": {"activity": "playing"}
+        }));
+        assert!(live.showing_match());
+        live.apply(&json!({
+            "map": {"name": "start", "clock_time": 90, "game_state": "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"},
+            "player": {"activity": "menu"}
+        }));
+        assert!(!live.showing_match());
+    }
+
+    #[test]
+    fn activity_maps_and_custom_games_never_show_timers() {
+        let mut event = Live::default();
+        event.apply(&json!({
+            "map": {
+                "name": "dota_cavern",
+                "customgamename": "",
+                "clock_time": 40,
+                "game_state": "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"
+            }
+        }));
+        assert!(!event.showing_match());
+
+        let mut custom = Live::default();
+        custom.apply(&json!({
+            "map": {
+                "name": "dota",
+                "customgamename": "overthrow",
+                "clock_time": 40,
+                "game_state": "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"
+            }
+        }));
+        assert!(!custom.showing_match());
+
+        let mut demo = Live::default();
+        demo.apply(&json!({
+            "map": {"name": "hero_demo", "clock_time": 10, "game_state": "DOTA_GAMERULES_STATE_PRE_GAME"}
+        }));
+        assert!(!demo.showing_match());
     }
 
     #[test]

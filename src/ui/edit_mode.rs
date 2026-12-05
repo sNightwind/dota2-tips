@@ -33,6 +33,8 @@ pub struct EditModeState {
     layout_name_error: Option<String>,
     snap_x: Vec<f32>,
     snap_y: Vec<f32>,
+    snap_lock_x: Option<SnapLock>,
+    snap_lock_y: Option<SnapLock>,
     unsaved_warning: bool,
 }
 
@@ -47,6 +49,8 @@ impl EditModeState {
             layout_name_error: None,
             snap_x: Vec::new(),
             snap_y: Vec::new(),
+            snap_lock_x: None,
+            snap_lock_y: None,
             unsaved_warning: false,
         }
     }
@@ -114,6 +118,8 @@ impl EditModeState {
                 && let Some(pointer) = resp.interact_pointer_pos()
             {
                 self.dragging = Some((id, pointer - rect.min));
+                self.snap_lock_x = None;
+                self.snap_lock_y = None;
             }
             if resp.dragged()
                 && let Some((drag_id, offset)) = self.dragging
@@ -141,6 +147,8 @@ impl EditModeState {
             }
             if resp.drag_stopped() {
                 self.dragging = None;
+                self.snap_lock_x = None;
+                self.snap_lock_y = None;
             }
         }
 
@@ -190,7 +198,7 @@ impl EditModeState {
     }
 
     fn apply_snap(
-        &self,
+        &mut self,
         raw_pos: Pos2,
         size: Vec2,
         moving_id: WidgetId,
@@ -206,61 +214,45 @@ impl EditModeState {
         let mut snapped_y = false;
 
         if self.draft.snap_to_elements {
-            let mut target_xs = vec![screen.center().x];
-            let mut target_ys = vec![screen.center().y];
-            for (&other_id, &other) in rects {
-                if other_id == moving_id {
+            let mut target_xs = vec![SnapTarget {
+                pos: screen.center().x,
+                edge: false,
+            }];
+            let mut target_ys = vec![SnapTarget {
+                pos: screen.center().y,
+                edge: false,
+            }];
+            for id in WidgetId::ALL {
+                if id == moving_id {
                     continue;
                 }
-                target_xs.extend([other.min.x, other.max.x, other.center().x]);
-                target_ys.extend([other.min.y, other.max.y, other.center().y]);
+                let Some(other) = rects.get(&id) else {
+                    continue;
+                };
+                target_xs.extend(edge_and_center(other.min.x, other.max.x));
+                target_ys.extend(edge_and_center(other.min.y, other.max.y));
             }
+            let target_xs = dedupe_targets(target_xs);
+            let target_ys = dedupe_targets(target_ys);
 
-            let mut best_dx = SNAP_THRESHOLD + 1.0;
-            let mut best_x = x;
-            let mut best_gx = None;
-            for &tx in &target_xs {
-                for &(anchor_offset, candidate_edge) in &[
-                    (0.0, x),
-                    (size.x * 0.5, x + size.x * 0.5),
-                    (size.x, x + size.x),
-                ] {
-                    let dist = (candidate_edge - tx).abs();
-                    if dist <= SNAP_THRESHOLD && dist < best_dx {
-                        best_dx = dist;
-                        best_x = tx - anchor_offset;
-                        best_gx = Some(tx);
-                    }
-                }
-            }
-            if let Some(guide) = best_gx {
-                x = best_x;
+            let (snapped, guide, lock) = snap_axis(x, size.x, &target_xs, self.snap_lock_x);
+            self.snap_lock_x = lock;
+            if let Some(guide) = guide {
+                x = snapped;
                 gx.push(guide);
                 snapped_x = true;
             }
 
-            let mut best_dy = SNAP_THRESHOLD + 1.0;
-            let mut best_y = y;
-            let mut best_gy = None;
-            for &ty in &target_ys {
-                for &(anchor_offset, candidate_edge) in &[
-                    (0.0, y),
-                    (size.y * 0.5, y + size.y * 0.5),
-                    (size.y, y + size.y),
-                ] {
-                    let dist = (candidate_edge - ty).abs();
-                    if dist <= SNAP_THRESHOLD && dist < best_dy {
-                        best_dy = dist;
-                        best_y = ty - anchor_offset;
-                        best_gy = Some(ty);
-                    }
-                }
-            }
-            if let Some(guide) = best_gy {
-                y = best_y;
+            let (snapped, guide, lock) = snap_axis(y, size.y, &target_ys, self.snap_lock_y);
+            self.snap_lock_y = lock;
+            if let Some(guide) = guide {
+                y = snapped;
                 gy.push(guide);
                 snapped_y = true;
             }
+        } else {
+            self.snap_lock_x = None;
+            self.snap_lock_y = None;
         }
 
         if self.draft.snap_to_grid {
@@ -916,4 +908,171 @@ impl EditModeState {
 
 fn tr(en: bool, zh: &'static str, english: &'static str) -> &'static str {
     if en { english } else { zh }
+}
+
+const SNAP_MERGE: f32 = 0.75;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SnapAnchor {
+    Start,
+    Center,
+    End,
+}
+
+impl SnapAnchor {
+    const ALL: [SnapAnchor; 3] = [SnapAnchor::Start, SnapAnchor::Center, SnapAnchor::End];
+
+    fn offset(self, size: f32) -> f32 {
+        match self {
+            Self::Start => 0.0,
+            Self::Center => size * 0.5,
+            Self::End => size,
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::Start => 0,
+            Self::Center => 1,
+            Self::End => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SnapLock {
+    guide: f32,
+    anchor: SnapAnchor,
+}
+
+#[derive(Clone, Copy)]
+struct SnapTarget {
+    pos: f32,
+    edge: bool,
+}
+
+fn edge_and_center(min: f32, max: f32) -> [SnapTarget; 3] {
+    [
+        SnapTarget { pos: min, edge: true },
+        SnapTarget {
+            pos: (min + max) * 0.5,
+            edge: false,
+        },
+        SnapTarget { pos: max, edge: true },
+    ]
+}
+
+/// 把几乎重合的边（例如两条进度条紧贴时的下底与上底）收成一条，避免辅助线在两条线上跳动。
+fn dedupe_targets(mut targets: Vec<SnapTarget>) -> Vec<SnapTarget> {
+    targets.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+    let mut merged: Vec<SnapTarget> = Vec::new();
+    for target in targets {
+        if let Some(last) = merged.last_mut()
+            && (target.pos - last.pos).abs() <= SNAP_MERGE
+        {
+            if target.edge {
+                last.edge = true;
+            }
+            continue;
+        }
+        merged.push(target);
+    }
+    merged
+}
+
+/// 选一条吸附线。已经吸住的线在阈值内保持不变，距离相同时优先贴边而不是贴中线。
+fn snap_axis(
+    raw_origin: f32,
+    size: f32,
+    targets: &[SnapTarget],
+    lock: Option<SnapLock>,
+) -> (f32, Option<f32>, Option<SnapLock>) {
+    if let Some(lock) = lock {
+        let dist = (raw_origin + lock.anchor.offset(size) - lock.guide).abs();
+        if dist <= SNAP_THRESHOLD {
+            let origin = lock.guide - lock.anchor.offset(size);
+            return (origin, Some(lock.guide), Some(lock));
+        }
+    }
+
+    let mut best: Option<(i32, u8, i32, u8, SnapLock)> = None;
+    for target in targets {
+        for anchor in SnapAnchor::ALL {
+            let dist = (raw_origin + anchor.offset(size) - target.pos).abs();
+            if dist > SNAP_THRESHOLD {
+                continue;
+            }
+            let key = (
+                (dist * 100.0).round() as i32,
+                if target.edge { 0 } else { 1 },
+                (target.pos * 100.0).round() as i32,
+                anchor.rank(),
+            );
+            let choice = SnapLock {
+                guide: target.pos,
+                anchor,
+            };
+            let better = best
+                .as_ref()
+                .is_none_or(|existing| (key.0, key.1, key.2, key.3) < (existing.0, existing.1, existing.2, existing.3));
+            if better {
+                best = Some((key.0, key.1, key.2, key.3, choice));
+            }
+        }
+    }
+
+    if let Some((_, _, _, _, lock)) = best {
+        let origin = lock.guide - lock.anchor.offset(size);
+        (origin, Some(lock.guide), Some(lock))
+    } else {
+        (raw_origin, None, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_neighbors_do_not_flip_the_guide() {
+        let height = 22.0;
+        let seam = 100.0;
+        let targets = dedupe_targets(vec![
+            SnapTarget {
+                pos: seam - height,
+                edge: true,
+            },
+            SnapTarget {
+                pos: seam - height * 0.5,
+                edge: false,
+            },
+            SnapTarget {
+                pos: seam,
+                edge: true,
+            },
+            SnapTarget {
+                pos: seam + 0.2,
+                edge: true,
+            },
+            SnapTarget {
+                pos: seam + height * 0.5,
+                edge: false,
+            },
+            SnapTarget {
+                pos: seam + height,
+                edge: true,
+            },
+        ]);
+        let raw = seam - height * 0.5;
+        let (origin, guide, lock) = snap_axis(raw, height, &targets, None);
+        assert_eq!(guide, Some(seam));
+        assert!((origin - raw).abs() < 0.01);
+
+        let (_, guide_again, lock_again) = snap_axis(raw + 0.35, height, &targets, lock);
+        assert_eq!(guide_again, Some(seam));
+        assert!(lock_again.is_some());
+
+        let released = snap_axis(raw - 80.0, height, &targets, lock_again);
+        assert_eq!(released.1, None);
+    }
 }
