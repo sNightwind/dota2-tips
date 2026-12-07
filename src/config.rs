@@ -19,6 +19,8 @@ pub struct Config {
     pub hero_name: String,
     /// 计时进度条剩余低于该秒数时变预警色。0 表示关闭。道具冷却保持蓝色。
     pub warn_under_sec: u32,
+    /// 对局中计时的详略，以及拉野、神符、道具就绪的短提示音。
+    pub attention: Attention,
     /// 手动选定的 Steam AccountID（None 表示自动选择最近登录或唯一账号）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_account_id: Option<u32>,
@@ -72,6 +74,46 @@ pub struct Rules {
     pub wisdom_interval_sec: u32,
     pub stack_left_sec: u32,
     pub stack_right_sec: u32,
+}
+
+/// 对局中地图计时占屏幕的方式。编辑模式始终按完整尺寸绘制，方便摆放。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimerPresence {
+    /// 从刷新到预警都显示完整计时条或方格。
+    Always,
+    /// 远离刷新时收成细条，进入预警或拉野窗口后恢复完整尺寸。
+    #[default]
+    Compact,
+    /// 平时不画，进入预警或拉野窗口后才出现。
+    AlertOnly,
+}
+
+/// 对局注意力：计时详略与可选短提示音。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Attention {
+    pub timer_presence: TimerPresence,
+    /// 总开关。关闭时下面三类都不会出声，状态仍会继续记录，避免再次打开时补响一串。
+    pub sound_enabled: bool,
+    /// 0..=100。
+    pub sound_volume: u8,
+    pub sound_stack: bool,
+    pub sound_power: bool,
+    pub sound_items: bool,
+}
+
+impl Default for Attention {
+    fn default() -> Self {
+        Self {
+            timer_presence: TimerPresence::Compact,
+            sound_enabled: false,
+            sound_volume: 70,
+            sound_stack: true,
+            sound_power: true,
+            sound_items: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -453,6 +495,14 @@ impl HudLayout {
         layout
     }
 
+    pub fn preset_for_key(key: &str) -> Option<Self> {
+        match key {
+            DEFAULT_LAYOUT_KEY => Some(Self::standard_preset()),
+            COMPACT_LAYOUT_KEY => Some(Self::compact_preset()),
+            _ => None,
+        }
+    }
+
     pub fn get(&self, id: WidgetId) -> &WidgetLayout {
         match id {
             WidgetId::TimerCamp => &self.timer_camp,
@@ -545,14 +595,8 @@ pub struct HudConfig {
 impl Default for HudConfig {
     fn default() -> Self {
         let mut layouts = BTreeMap::new();
-        layouts.insert(
-            DEFAULT_LAYOUT_KEY.to_string(),
-            HudLayout::standard_preset(),
-        );
-        layouts.insert(
-            COMPACT_LAYOUT_KEY.to_string(),
-            HudLayout::compact_preset(),
-        );
+        layouts.insert(DEFAULT_LAYOUT_KEY.to_string(), HudLayout::standard_preset());
+        layouts.insert(COMPACT_LAYOUT_KEY.to_string(), HudLayout::compact_preset());
         Self {
             active_layout: DEFAULT_LAYOUT_KEY.to_string(),
             show_grid: true,
@@ -596,17 +640,37 @@ impl HudConfig {
         }
     }
 
+    pub fn is_builtin_layout(key: &str) -> bool {
+        key == DEFAULT_LAYOUT_KEY || key == COMPACT_LAYOUT_KEY
+    }
+
+    /// 内置方案在前，自定义方案按名称排序。托盘和编辑面板共用这个顺序。
+    pub fn ordered_layout_keys(&self) -> Vec<String> {
+        let mut builtins = Vec::new();
+        let mut custom = Vec::new();
+        for key in self.layouts.keys() {
+            if Self::is_builtin_layout(key) {
+                builtins.push(key.clone());
+            } else {
+                custom.push(key.clone());
+            }
+        }
+        builtins.sort_by_key(|key| match key.as_str() {
+            DEFAULT_LAYOUT_KEY => 0,
+            COMPACT_LAYOUT_KEY => 1,
+            _ => 2,
+        });
+        builtins.extend(custom);
+        builtins
+    }
+
     pub fn normalize(&mut self) {
         self.grid_size = self.grid_size.clamp(12.0, 96.0);
         if self.layouts.is_empty() {
-            self.layouts.insert(
-                DEFAULT_LAYOUT_KEY.to_string(),
-                HudLayout::standard_preset(),
-            );
-            self.layouts.insert(
-                COMPACT_LAYOUT_KEY.to_string(),
-                HudLayout::compact_preset(),
-            );
+            self.layouts
+                .insert(DEFAULT_LAYOUT_KEY.to_string(), HudLayout::standard_preset());
+            self.layouts
+                .insert(COMPACT_LAYOUT_KEY.to_string(), HudLayout::compact_preset());
         }
         if !self.layouts.contains_key(&self.active_layout) {
             self.active_layout = self
@@ -630,6 +694,7 @@ impl Default for Config {
             theme: "dark".to_string(),
             hero_name: "full".to_string(),
             warn_under_sec: 10,
+            attention: Attention::default(),
             setup_account_id: None,
             bars: Bars::default(),
             rules: Rules::default(),
@@ -719,7 +784,7 @@ impl Config {
     }
 }
 
-const CURRENT_SCHEMA: u32 = 6;
+const CURRENT_SCHEMA: u32 = 7;
 
 pub fn beside_exe() -> PathBuf {
     std::env::current_exe()
@@ -762,6 +827,7 @@ pub fn normalize(config: &mut Config) {
         config.hero_name = "full".to_string();
     }
     config.warn_under_sec = config.warn_under_sec.min(600);
+    config.attention.sound_volume = config.attention.sound_volume.min(100);
     if config.rules.stack_left_sec > config.rules.stack_right_sec {
         std::mem::swap(
             &mut config.rules.stack_left_sec,
@@ -820,7 +886,7 @@ fn render(config: &Config) -> Result<String, String> {
 pub fn save(path: &Path, config: &Config) -> Result<(), String> {
     let body = render(config)?;
     let text = format!(
-        "# dota2-tips 玩家配置。HUD 编辑模式与设置界面会写回这个文件。\n# language: zh 或 en。theme: dark 或 light。hero_name: full、short 或 both。\n# warn_under_sec: 计时条剩余低于该秒数时进入预警态。0 表示关闭。道具冷却保持蓝色。\n# 7.42：野区赏金 0:00 起每 240 秒；中路圣水 120 与 240 秒；中路神符 360 秒起每 120 秒。\n# 莲花池 180 秒起每 180 秒一朵；智慧神龛 420 秒起每 420 秒激活一次。\n\n{body}"
+        "# dota2-tips 玩家配置。HUD 编辑模式与设置界面会写回这个文件。\n# language: zh 或 en。theme: dark 或 light。hero_name: full、short 或 both。\n# warn_under_sec: 计时条剩余低于该秒数时进入预警态。0 表示关闭。道具冷却保持蓝色。\n# attention.timer_presence: always、compact 或 alert_only。默认 compact，远离刷新时收成细条。\n# attention.sound_enabled: 短提示音总开关，默认关闭。sound_volume: 0 到 100。\n# sound_stack、sound_power、sound_items: 拉野窗口、中路神符、道具就绪。\n# 7.42：野区赏金 0:00 起每 240 秒；中路圣水 120 与 240 秒；中路神符 360 秒起每 120 秒。\n# 莲花池 180 秒起每 180 秒一朵；智慧神龛 420 秒起每 420 秒激活一次。\n\n{body}"
     );
     write_atomic(path, text.as_bytes()).map_err(|error| format!("无法写入配置：{error}"))
 }
@@ -852,6 +918,12 @@ mod tests {
         assert_eq!(partial.language, "en");
         assert!(partial.bars.camp.enabled);
         assert_eq!(partial.warn_under_sec, 10);
+        assert_eq!(partial.attention.timer_presence, TimerPresence::Compact);
+        assert!(!partial.attention.sound_enabled);
+        assert_eq!(partial.attention.sound_volume, 70);
+        assert!(partial.attention.sound_stack);
+        assert!(partial.attention.sound_power);
+        assert!(partial.attention.sound_items);
         assert_eq!(partial.rules.power_first_sec, 360);
         assert_eq!(partial.rules.lotus_first_sec, 180);
         assert_eq!(partial.rules.wisdom_interval_sec, 420);
@@ -927,19 +999,13 @@ mod tests {
             ..Default::default()
         };
         config.hud.grid_size = 2.0;
-        let camp = config
-            .hud
-            .current_layout_mut()
-            .get_mut(WidgetId::TimerCamp);
+        let camp = config.hud.current_layout_mut().get_mut(WidgetId::TimerCamp);
         camp.x = -0.5;
         camp.y = 2.0;
         camp.scale = 9.0;
         camp.opacity = 0.01;
         camp.style = WidgetStyle::Row;
-        let slot0 = config
-            .hud
-            .current_layout_mut()
-            .get_mut(WidgetId::ItemSlot0);
+        let slot0 = config.hud.current_layout_mut().get_mut(WidgetId::ItemSlot0);
         slot0.style = WidgetStyle::Bar;
         normalize(&mut config);
         assert_eq!(config.theme, "dark");
@@ -981,7 +1047,11 @@ mod tests {
             WidgetStyle::Tile
         );
         assert_eq!(
-            loaded.hud.current_layout().get(WidgetId::ItemTeleport).style,
+            loaded
+                .hud
+                .current_layout()
+                .get(WidgetId::ItemTeleport)
+                .style,
             WidgetStyle::Bar
         );
     }
@@ -998,5 +1068,45 @@ mod tests {
 
         let without: Config = toml::from_str("schema = 6\n").unwrap();
         assert_eq!(without.setup_account_id, None);
+    }
+
+    #[test]
+    fn attention_defaults_to_compact_and_clamps_volume() {
+        let mut config = Config::default();
+        assert_eq!(config.attention.timer_presence, TimerPresence::Compact);
+        assert!(!config.attention.sound_enabled);
+        config.attention.timer_presence = TimerPresence::Always;
+        config.attention.sound_enabled = true;
+        config.attention.sound_volume = 250;
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert!(text.contains("timer_presence = \"always\""));
+        let mut loaded: Config = toml::from_str(&text).unwrap();
+        normalize(&mut loaded);
+        assert_eq!(loaded.attention.timer_presence, TimerPresence::Always);
+        assert!(loaded.attention.sound_enabled);
+        assert_eq!(loaded.attention.sound_volume, 100);
+        assert_eq!(loaded.schema, CURRENT_SCHEMA);
+    }
+
+    #[test]
+    fn layout_keys_list_builtins_before_saved_custom_names() {
+        let mut hud = HudConfig::default();
+        hud.layouts
+            .insert("边路".to_string(), HudLayout::standard_preset());
+        hud.layouts
+            .insert("alpha".to_string(), HudLayout::standard_preset());
+        assert_eq!(
+            hud.ordered_layout_keys(),
+            vec![
+                DEFAULT_LAYOUT_KEY.to_string(),
+                COMPACT_LAYOUT_KEY.to_string(),
+                "alpha".to_string(),
+                "边路".to_string()
+            ]
+        );
+        assert!(HudConfig::is_builtin_layout(DEFAULT_LAYOUT_KEY));
+        assert!(!HudConfig::is_builtin_layout("alpha"));
+        assert!(HudLayout::preset_for_key(COMPACT_LAYOUT_KEY).is_some());
+        assert!(HudLayout::preset_for_key("alpha").is_none());
     }
 }

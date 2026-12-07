@@ -1,4 +1,4 @@
-use crate::config::{Config, HudLayout, WidgetId, WidgetLayout, WidgetStyle};
+use crate::config::{Config, HudLayout, TimerPresence, WidgetId, WidgetLayout, WidgetStyle};
 use crate::heroes;
 use crate::model::{self, ItemSlot, Live};
 use crate::ui::paint::{self, WowBarSpec, WowTileSpec};
@@ -103,6 +103,51 @@ pub struct HudFrameData {
     pub items: HashMap<ItemSlot, HudEntry>,
     pub visible_enemies: Vec<String>,
     pub missing_enemies: Vec<MissingEntry>,
+    /// 当前时刻落在拉野窗口内。窗口外的拉野条即使因预警阈值变色，也不算窗口已打开。
+    pub stack_inside: bool,
+}
+
+/// 道具剩余时间小于等于该值时视为已就绪。
+const ITEM_READY_EPSILON: f64 = 0.05;
+
+pub fn item_is_ready(remaining: f64) -> bool {
+    remaining <= ITEM_READY_EPSILON
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimerVisual {
+    Full,
+    Quiet,
+    Hidden,
+}
+
+/// 编辑模式始终画完整尺寸。对局中，预警和拉野窗口内恢复完整，其余按详略设置收起或藏起。
+fn timer_visual(editing: bool, presence: TimerPresence, urgent: bool) -> TimerVisual {
+    if editing || presence == TimerPresence::Always || urgent {
+        TimerVisual::Full
+    } else if presence == TimerPresence::AlertOnly {
+        TimerVisual::Hidden
+    } else {
+        TimerVisual::Quiet
+    }
+}
+
+fn quiet_bar_height(full: f32) -> f32 {
+    let target = full * 0.68;
+    if full <= 16.0 {
+        full
+    } else {
+        target.clamp(16.0, full)
+    }
+}
+
+fn quiet_tile_size(full: f32) -> f32 {
+    let target = full * 0.78;
+    if full <= 40.0 {
+        full
+    } else {
+        target.clamp(40.0, full)
+    }
 }
 
 impl HudFrameData {
@@ -157,6 +202,7 @@ pub fn collect_frame_data(
             items: HashMap::new(),
             visible_enemies: Vec::new(),
             missing_enemies: Vec::new(),
+            stack_inside: false,
         };
     }
 
@@ -165,6 +211,7 @@ pub fn collect_frame_data(
     let warn_under = config.warn_under_sec;
 
     let mut timers = HashMap::new();
+    let mut stack_inside = false;
 
     let mut push_timer = |kind: TimerKind,
                           title: &str,
@@ -193,9 +240,17 @@ pub fn collect_frame_data(
             fill_color,
             right_text: paint::format_bar_remaining(remaining, show_tenths),
             tile_text: paint::format_tile_remaining(remaining, show_tenths),
-            right_color: if urgent { COLOR_URGENT_TEXT } else { TEXT_PRIMARY },
+            right_color: if urgent {
+                COLOR_URGENT_TEXT
+            } else {
+                TEXT_PRIMARY
+            },
             urgent,
-            badge_color: badge.or(if urgent { Some(COLOR_WARN_BRIGHT) } else { None }),
+            badge_color: badge.or(if urgent {
+                Some(COLOR_WARN_BRIGHT)
+            } else {
+                None
+            }),
             icon_key: Some(icon_key.to_string()),
         };
         timers.insert(kind, entry);
@@ -228,6 +283,7 @@ pub fn collect_frame_data(
         config.rules.stack_left_sec as f64,
         config.rules.stack_right_sec as f64,
     ) {
+        stack_inside = window.inside;
         push_timer(
             TimerKind::Stack,
             tr(en, "拉野窗口", "Stack Window"),
@@ -358,7 +414,7 @@ pub fn collect_frame_data(
         let ready_label = tr(en, "已就绪", "Ready");
         for item in &live.items {
             let remaining = item.remaining_now(paused);
-            let is_ready = remaining <= 0.05;
+            let is_ready = item_is_ready(remaining);
             let title = heroes::display_item(&item.name);
             let short_title = heroes::short_item_name(&item.name, &title);
             items.insert(
@@ -429,29 +485,34 @@ pub fn collect_frame_data(
         items,
         visible_enemies,
         missing_enemies,
+        stack_inside,
     }
 }
 
 fn preview_timer_entry(kind: TimerKind, en: bool, tenths: bool) -> HudEntry {
-    let sample = |title: &str,
-                  short: &str,
-                  rem: f64,
-                  total: f64,
-                  stripe: Color32,
-                  urgent: bool| HudEntry {
-        title: title.to_string(),
-        short_title: short.to_string(),
-        remaining: rem,
-        ratio: model::ratio(rem, total),
-        stripe_color: stripe,
-        fill_color: if urgent { COLOR_WARN } else { stripe },
-        right_text: paint::format_bar_remaining(rem, tenths),
-        tile_text: paint::format_tile_remaining(rem, tenths),
-        right_color: if urgent { COLOR_URGENT_TEXT } else { TEXT_PRIMARY },
-        urgent,
-        badge_color: if urgent { Some(COLOR_WARN_BRIGHT) } else { None },
-        icon_key: None,
-    };
+    let sample =
+        |title: &str, short: &str, rem: f64, total: f64, stripe: Color32, urgent: bool| HudEntry {
+            title: title.to_string(),
+            short_title: short.to_string(),
+            remaining: rem,
+            ratio: model::ratio(rem, total),
+            stripe_color: stripe,
+            fill_color: if urgent { COLOR_WARN } else { stripe },
+            right_text: paint::format_bar_remaining(rem, tenths),
+            tile_text: paint::format_tile_remaining(rem, tenths),
+            right_color: if urgent {
+                COLOR_URGENT_TEXT
+            } else {
+                TEXT_PRIMARY
+            },
+            urgent,
+            badge_color: if urgent {
+                Some(COLOR_WARN_BRIGHT)
+            } else {
+                None
+            },
+            icon_key: None,
+        };
 
     match kind {
         TimerKind::Camp => sample(
@@ -616,6 +677,7 @@ fn build_preview_data(config: &Config, status_text: String, tenths: bool) -> Hud
         items,
         visible_enemies,
         missing_enemies,
+        stack_inside: true,
     }
 }
 
@@ -626,6 +688,7 @@ struct RenderCtx<'a> {
     data: &'a HudFrameData,
     en: bool,
     editing: bool,
+    presence: TimerPresence,
     show_tenths: bool,
     time_sec: f64,
 }
@@ -646,6 +709,7 @@ pub fn render_hud_widgets(
     data: &HudFrameData,
     en: bool,
     editing: bool,
+    presence: TimerPresence,
     show_tenths: bool,
     time_sec: f64,
 ) -> HashMap<WidgetId, Rect> {
@@ -656,6 +720,7 @@ pub fn render_hud_widgets(
         data,
         en,
         editing,
+        presence,
         show_tenths,
         time_sec,
     };
@@ -693,7 +758,18 @@ fn render_single_widget(rctx: &RenderCtx<'_>, id: WidgetId, cfg: &WidgetLayout) 
             None if rctx.editing => preview_timer_entry(kind, rctx.en, rctx.show_tenths),
             None => return None,
         };
-        return Some(render_single_entry(rctx, cfg, &entry, &dims, false));
+        let visual = timer_visual(rctx.editing, rctx.presence, entry.urgent);
+        if visual == TimerVisual::Hidden {
+            return None;
+        }
+        return Some(render_single_entry(
+            rctx,
+            cfg,
+            &entry,
+            &dims,
+            false,
+            visual == TimerVisual::Quiet,
+        ));
     }
 
     if let Some(slot) = item_slot_from_widget(id) {
@@ -702,7 +778,7 @@ fn render_single_widget(rctx: &RenderCtx<'_>, id: WidgetId, cfg: &WidgetLayout) 
             None if rctx.editing => preview_item_entry(slot, rctx.en, rctx.show_tenths),
             None => return None,
         };
-        return Some(render_single_entry(rctx, cfg, &entry, &dims, false));
+        return Some(render_single_entry(rctx, cfg, &entry, &dims, false, false));
     }
 
     match id {
@@ -755,6 +831,7 @@ fn render_single_widget(rctx: &RenderCtx<'_>, id: WidgetId, cfg: &WidgetLayout) 
                     opacity: cfg.opacity,
                     urgent: false,
                     emphasized: false,
+                    quiet: false,
                     time_sec: rctx.time_sec,
                 },
             );
@@ -771,9 +848,20 @@ fn render_single_entry(
     entry: &HudEntry,
     dims: &WidgetDims,
     emphasized: bool,
+    quiet: bool,
 ) -> Rect {
+    let opacity = if quiet {
+        cfg.opacity * 0.48
+    } else {
+        cfg.opacity
+    };
     if cfg.style == WidgetStyle::Tile {
-        let size = Vec2::splat(dims.tile_s);
+        let tile = if quiet {
+            quiet_tile_size(dims.tile_s)
+        } else {
+            dims.tile_s
+        };
+        let size = Vec2::splat(tile);
         let origin = anchored_origin(rctx.screen, cfg.x, cfg.y, size, false);
         let rect = Rect::from_min_size(origin, size);
         paint::draw_wow_tile(
@@ -791,7 +879,7 @@ fn render_single_entry(
                 fill_color: entry.fill_color,
                 value_color: entry.right_color,
                 badge_color: entry.badge_color,
-                opacity: cfg.opacity,
+                opacity,
                 urgent: entry.urgent,
                 time_sec: rctx.time_sec,
             },
@@ -799,22 +887,33 @@ fn render_single_entry(
         return rect;
     }
 
-    let size = Vec2::new(dims.width, dims.bar_h);
+    let bar_h = if quiet {
+        quiet_bar_height(dims.bar_h)
+    } else {
+        dims.bar_h
+    };
+    let size = Vec2::new(dims.width, bar_h);
     let origin = anchored_origin(rctx.screen, cfg.x, cfg.y, size, false);
     let rect = Rect::from_min_size(origin, size);
+    let left_text = if quiet {
+        entry.short_title.as_str()
+    } else {
+        entry.title.as_str()
+    };
     paint::draw_wow_bar(
         rctx.painter,
         &WowBarSpec {
             rect,
-            left_text: &entry.title,
+            left_text,
             right_text: &entry.right_text,
             ratio: entry.ratio,
             stripe_color: entry.stripe_color,
             fill_color: entry.fill_color,
             right_color: entry.right_color,
-            opacity: cfg.opacity,
+            opacity,
             urgent: entry.urgent,
             emphasized,
+            quiet,
             time_sec: rctx.time_sec,
         },
     );
@@ -927,6 +1026,7 @@ fn render_entry_group(
                 opacity: cfg.opacity,
                 urgent: entry.urgent,
                 emphasized,
+                quiet: false,
                 time_sec: rctx.time_sec,
             },
         );
@@ -965,7 +1065,11 @@ fn render_visible_enemies(
                 cursor_x = 0.0;
                 cursor_y += bar_h + gap;
             }
-            placements.push((Pos2::new(cursor_x, cursor_y), Vec2::new(est_w, bar_h), name.as_str()));
+            placements.push((
+                Pos2::new(cursor_x, cursor_y),
+                Vec2::new(est_w, bar_h),
+                name.as_str(),
+            ));
             cursor_x += est_w + gap;
             max_w = max_w.max(cursor_x - gap);
         }
@@ -1044,8 +1148,7 @@ fn render_missing_enemies(
         let cols = cols.min(entries.len().max(1));
         let rows = entries.len().div_ceil(cols);
         let total_w = (cols as f32 * tile_s + (cols.saturating_sub(1)) as f32 * gap).max(96.0);
-        let total_h =
-            header_h + gap + rows as f32 * tile_s + (rows.saturating_sub(1)) as f32 * gap;
+        let total_h = header_h + gap + rows as f32 * tile_s + (rows.saturating_sub(1)) as f32 * gap;
         let origin = anchored_origin(
             rctx.screen,
             cfg.x,
@@ -1162,6 +1265,7 @@ fn render_missing_enemies(
                 opacity: cfg.opacity,
                 urgent: long_missing,
                 emphasized: false,
+                quiet: false,
                 time_sec: rctx.time_sec,
             },
         );
@@ -1170,13 +1274,7 @@ fn render_missing_enemies(
     Rect::from_min_size(origin, Vec2::new(width, total_h))
 }
 
-fn draw_section_header(
-    painter: &Painter,
-    rect: Rect,
-    title: &str,
-    accent: Color32,
-    opacity: f32,
-) {
+fn draw_section_header(painter: &Painter, rect: Rect, title: &str, accent: Color32, opacity: f32) {
     let font_size = (rect.height() * 0.72).clamp(10.0, 15.0);
     paint::draw_outlined_text(
         painter,
@@ -1190,13 +1288,7 @@ fn draw_section_header(
 }
 
 /// 根据 `grow_up` 计算框体左上角屏幕坐标：`grow_up == true` 时 `norm_y` 锚定框体底边，条目增加时向上生长。
-pub fn anchored_origin(
-    screen: Rect,
-    norm_x: f32,
-    norm_y: f32,
-    size: Vec2,
-    grow_up: bool,
-) -> Pos2 {
+pub fn anchored_origin(screen: Rect, norm_x: f32, norm_y: f32, size: Vec2, grow_up: bool) -> Pos2 {
     let max_x = (screen.max.x - size.x).max(screen.min.x);
     let max_y = (screen.max.y - size.y).max(screen.min.y);
     let x = (screen.min.x + norm_x * screen.width()).clamp(screen.min.x, max_x);
@@ -1210,7 +1302,13 @@ pub fn anchored_origin(
 
 fn estimate_text_width(text: &str, font_size: f32) -> f32 {
     text.chars()
-        .map(|ch| if ch.is_ascii() { font_size * 0.58 } else { font_size * 1.02 })
+        .map(|ch| {
+            if ch.is_ascii() {
+                font_size * 0.58
+            } else {
+                font_size * 1.02
+            }
+        })
         .sum()
 }
 
@@ -1240,7 +1338,11 @@ mod tests {
         assert!(preview.items.contains_key(&ItemSlot::Slot0));
         assert!(preview.items.contains_key(&ItemSlot::Teleport));
         assert!(preview.items.contains_key(&ItemSlot::Neutral));
-        assert!(!preview.active_alerts(config.hud.current_layout()).is_empty());
+        assert!(
+            !preview
+                .active_alerts(config.hud.current_layout())
+                .is_empty()
+        );
         assert!(!preview.visible_enemies.is_empty());
         assert!(!preview.missing_enemies.is_empty());
 
@@ -1278,18 +1380,68 @@ mod tests {
         assert!(frame.in_match);
         assert!(frame.timers.contains_key(&TimerKind::Camp));
         assert!(frame.timers.contains_key(&TimerKind::Stack));
+        assert!(frame.stack_inside);
         let alerts = frame.active_alerts(config.hud.current_layout());
-        assert!(alerts.iter().any(|e| e.icon_key.as_deref() == Some("timer_stack")));
-        assert!(alerts.iter().any(|e| e.icon_key.as_deref() == Some("timer_camp")));
+        assert!(
+            alerts
+                .iter()
+                .any(|e| e.icon_key.as_deref() == Some("timer_stack"))
+        );
+        assert!(
+            alerts
+                .iter()
+                .any(|e| e.icon_key.as_deref() == Some("timer_camp"))
+        );
         // 在 HUD 布局中关闭某计时后，关键预警也会同步排除该计时
         let mut custom_layout = HudLayout::standard_preset();
         custom_layout.timer_stack.enabled = false;
         let filtered_alerts = frame.active_alerts(&custom_layout);
-        assert!(!filtered_alerts.iter().any(|e| e.icon_key.as_deref() == Some("timer_stack")));
-        assert!(filtered_alerts.iter().any(|e| e.icon_key.as_deref() == Some("timer_camp")));
+        assert!(
+            !filtered_alerts
+                .iter()
+                .any(|e| e.icon_key.as_deref() == Some("timer_stack"))
+        );
+        assert!(
+            filtered_alerts
+                .iter()
+                .any(|e| e.icon_key.as_deref() == Some("timer_camp"))
+        );
         assert_eq!(frame.items.len(), 2);
         assert_eq!(frame.items[&ItemSlot::Slot0].short_title, "BKB");
         assert_eq!(frame.items[&ItemSlot::Teleport].short_title, "TP");
         assert_eq!(frame.visible_enemies, vec!["斧王".to_string()]);
+    }
+
+    #[test]
+    fn timer_presence_hides_or_thins_only_outside_alerts_and_edit_mode() {
+        assert_eq!(
+            timer_visual(true, TimerPresence::AlertOnly, false),
+            TimerVisual::Full
+        );
+        assert_eq!(
+            timer_visual(false, TimerPresence::Always, false),
+            TimerVisual::Full
+        );
+        assert_eq!(
+            timer_visual(false, TimerPresence::Compact, false),
+            TimerVisual::Quiet
+        );
+        assert_eq!(
+            timer_visual(false, TimerPresence::Compact, true),
+            TimerVisual::Full
+        );
+        assert_eq!(
+            timer_visual(false, TimerPresence::AlertOnly, false),
+            TimerVisual::Hidden
+        );
+        assert_eq!(
+            timer_visual(false, TimerPresence::AlertOnly, true),
+            TimerVisual::Full
+        );
+        assert!((quiet_bar_height(22.0) - 16.0).abs() < 0.01);
+        assert!((quiet_bar_height(13.0) - 13.0).abs() < 0.01);
+        assert!(quiet_bar_height(40.0) < 40.0);
+        assert!((quiet_tile_size(56.0) - 43.68).abs() < 0.05);
+        assert!((quiet_tile_size(30.0) - 30.0).abs() < 0.01);
     }
 }

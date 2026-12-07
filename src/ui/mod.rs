@@ -1,3 +1,5 @@
+mod attention;
+mod chime;
 mod edit_mode;
 mod paint;
 mod settings;
@@ -69,13 +71,16 @@ pub fn run(bind: String, token: String) -> Result<(), String> {
             });
 
             let en = config.language_is_en();
-            let (tray, tray_error) = match TrayController::new(cc.egui_ctx.clone(), en) {
-                Ok(t) => (Some(t), None),
-                Err(err) => {
-                    eprintln!("{err}");
-                    (None, Some(err))
-                }
-            };
+            let scheme_keys = config.hud.ordered_layout_keys();
+            let active_layout = config.hud.active_layout.clone();
+            let (tray, tray_error) =
+                match TrayController::new(cc.egui_ctx.clone(), en, &scheme_keys, &active_layout) {
+                    Ok(t) => (Some(t), None),
+                    Err(err) => {
+                        eprintln!("{err}");
+                        (None, Some(err))
+                    }
+                };
             Ok(Box::new(TipsApp::new(
                 config,
                 path,
@@ -156,6 +161,8 @@ struct TipsApp {
     applied_theme: Option<theme::UiTheme>,
     save_error: Option<String>,
     started_at: Instant,
+    attention: attention::AttentionWatch,
+    chime: chime::ChimePlayer,
 }
 
 impl TipsApp {
@@ -197,6 +204,32 @@ impl TipsApp {
             applied_theme,
             save_error: None,
             started_at: Instant::now(),
+            attention: attention::AttentionWatch::default(),
+            chime: chime::ChimePlayer::new(),
+        }
+    }
+
+    fn sync_attention(&mut self, editing: bool, live: &Live, data: &widgets::HudFrameData) {
+        if editing || !data.in_match {
+            self.attention.reset();
+            return;
+        }
+        let sample = attention::AttentionSample {
+            in_match: true,
+            paused: live.clock.as_ref().is_some_and(|clock| clock.paused),
+            power_urgent: data
+                .timers
+                .get(&widgets::TimerKind::Power)
+                .is_some_and(|entry| entry.urgent),
+            stack_inside: data.stack_inside,
+            items: data
+                .items
+                .iter()
+                .map(|(slot, entry)| (*slot, widgets::item_is_ready(entry.remaining)))
+                .collect(),
+        };
+        for cue in attention::poll_cues(&mut self.attention, &sample, &self.config.attention) {
+            self.chime.play(cue, self.config.attention.sound_volume);
         }
     }
 
@@ -302,9 +335,39 @@ impl TipsApp {
                 TrayAction::ToggleVisible => {
                     self.hud_hidden = !self.hud_hidden;
                 }
+                TrayAction::SelectScheme(key) => {
+                    if let Some(tray) = &mut self.tray {
+                        tray.invalidate_scheme();
+                    }
+                    self.switch_layout(key);
+                }
                 TrayAction::Quit => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+            }
+        }
+    }
+
+    fn switch_layout(&mut self, key: String) {
+        let saved = self.config.hud.layouts.contains_key(&key);
+        let drafted = self
+            .edit_state
+            .as_ref()
+            .is_some_and(|edit| edit.draft.layouts.contains_key(&key));
+        if !saved && !drafted {
+            return;
+        }
+        if let Some(edit) = &mut self.edit_state
+            && drafted
+        {
+            edit.draft.active_layout = key.clone();
+        }
+        if saved && self.config.hud.active_layout != key {
+            self.config.hud.active_layout = key.clone();
+            if self.persist()
+                && let Some(edit) = &mut self.edit_state
+            {
+                edit.accept_saved_scheme(&key);
             }
         }
     }
@@ -390,9 +453,35 @@ impl eframe::App for TipsApp {
             show_tenths,
             listen_err.as_deref(),
         );
+        self.sync_attention(editing, &live, &data);
 
+        let (scheme_keys, active_scheme) = if editing {
+            if let Some(edit) = &self.edit_state {
+                (
+                    edit.draft.ordered_layout_keys(),
+                    edit.draft.active_layout.clone(),
+                )
+            } else {
+                (
+                    self.config.hud.ordered_layout_keys(),
+                    self.config.hud.active_layout.clone(),
+                )
+            }
+        } else {
+            (
+                self.config.hud.ordered_layout_keys(),
+                self.config.hud.active_layout.clone(),
+            )
+        };
         if let Some(tray) = &mut self.tray {
-            tray.sync_state(en, editing, self.hud_hidden, &data.status_text);
+            tray.sync_state(
+                en,
+                editing,
+                self.hud_hidden,
+                &data.status_text,
+                &scheme_keys,
+                &active_scheme,
+            );
         }
 
         // 编辑模式下先画网格与极浅蒙版
@@ -419,6 +508,7 @@ impl eframe::App for TipsApp {
                 &data,
                 en,
                 editing,
+                self.config.attention.timer_presence,
                 show_tenths,
                 time_sec,
             )
@@ -495,6 +585,11 @@ impl eframe::App for TipsApp {
                     SettingsAction::ConfigChanged => {
                         self.sync_theme(ui.ctx());
                         let _ = self.persist();
+                    }
+                    SettingsAction::PreviewChime => {
+                        let _ = self.persist();
+                        self.chime
+                            .play(attention::Cue::Power, self.config.attention.sound_volume);
                     }
                     SettingsAction::OpenEditHud => {
                         self.enter_edit_mode(ui.ctx());

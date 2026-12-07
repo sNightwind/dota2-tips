@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, TimerPresence};
 use crate::dota_setup::{
     self, AccountTarget, ActionReport, CfgOutcome, CfgPresence, LaunchOutcome, Note, SetupStatus,
     SteamAccount,
@@ -42,6 +42,7 @@ pub enum SettingsAction {
     Close,
     OpenEditHud,
     ConfigChanged,
+    PreviewChime,
 }
 
 pub struct SettingsPanel {
@@ -52,6 +53,7 @@ pub struct SettingsPanel {
     setup_busy: bool,
     setup_latched: bool,
     setup_rx: Option<mpsc::Receiver<SetupMsg>>,
+    preview_chime: bool,
 }
 
 impl SettingsPanel {
@@ -64,6 +66,7 @@ impl SettingsPanel {
             setup_busy: false,
             setup_latched: false,
             setup_rx: None,
+            preview_chime: false,
         }
     }
 
@@ -216,6 +219,10 @@ impl SettingsPanel {
             });
         });
 
+        if self.preview_chime {
+            self.preview_chime = false;
+            return SettingsAction::PreviewChime;
+        }
         action
     }
 
@@ -289,20 +296,14 @@ impl SettingsPanel {
         ui.horizontal(|ui| {
             ui.label(RichText::new(tr(en, "主题颜色", "Theme")).color(palette.text_muted));
             if ui
-                .selectable_label(
-                    !config.theme_is_light(),
-                    tr(en, "深色 (Dark)", "Dark"),
-                )
+                .selectable_label(!config.theme_is_light(), tr(en, "深色 (Dark)", "Dark"))
                 .clicked()
             {
                 config.theme = "dark".to_string();
                 changed = true;
             }
             if ui
-                .selectable_label(
-                    config.theme_is_light(),
-                    tr(en, "浅色 (Light)", "Light"),
-                )
+                .selectable_label(config.theme_is_light(), tr(en, "浅色 (Light)", "Light"))
                 .clicked()
             {
                 config.theme = "light".to_string();
@@ -383,9 +384,13 @@ impl SettingsPanel {
 
         if self.setup_status.is_none() {
             ui.label(
-                RichText::new(tr(en, "正在检查本机 Dota 与 Steam…", "Checking Dota and Steam…"))
-                    .color(palette.text_muted)
-                    .size(12.0),
+                RichText::new(tr(
+                    en,
+                    "正在检查本机 Dota 与 Steam…",
+                    "Checking Dota and Steam…",
+                ))
+                .color(palette.text_muted)
+                .size(12.0),
             );
         }
 
@@ -520,7 +525,10 @@ impl SettingsPanel {
         let mut job = None;
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(ready, egui::Button::new(tr(en, "安装配置", "Install setup")))
+                .add_enabled(
+                    ready,
+                    egui::Button::new(tr(en, "安装配置", "Install setup")),
+                )
                 .clicked()
             {
                 job = Some(SetupJob::Install(self.selected_target));
@@ -571,12 +579,14 @@ impl SettingsPanel {
         ui.label(
             RichText::new(tr(
                 en,
-                "全部 7 项地图计时已默认启用；各计时条的显示/隐藏、位置以及「计时条 / 倒计时方格」形态请在「HUD 编辑模式」中单独控制。",
-                "All 7 map timers are active by default. Control each timer's visibility, position, and Bar/Tile style in HUD Edit Mode.",
+                "各计时的显隐、位置和「计时条 / 方格」仍在 HUD 编辑模式里调。下面决定对局中平时收多干净。",
+                "Visibility, position, and Bar/Tile stay in HUD Edit Mode. The options below decide how quiet timers stay during a match.",
             ))
             .color(palette.text_muted)
             .size(12.0),
         );
+        ui.add_space(6.0);
+        changed |= self.attention_section(ui, config, palette);
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -599,8 +609,8 @@ impl SettingsPanel {
         ui.label(
             RichText::new(tr(
                 en,
-                "低于该秒数时计时变预警色并弹出「关键预警强调」。0 表示关闭预警。",
-                "Triggers urgent color and Critical Alerts under this threshold. 0 disables.",
+                "低于该秒数时计时变预警色、恢复完整尺寸，并进入「关键预警」。0 表示关闭变色；神符提示音也会跟着关掉。",
+                "Under this many seconds the timer turns urgent, expands, and joins Critical Alerts. 0 disables the color change and the rune cue.",
             ))
             .color(palette.text_muted)
             .size(12.0),
@@ -722,9 +732,13 @@ impl SettingsPanel {
     ) -> bool {
         let en = config.language_is_en();
         ui.label(
-            RichText::new(tr(en, "道具冷却监控已默认启用", "Item cooldown tracking is always active"))
-                .color(palette.section_text)
-                .strong(),
+            RichText::new(tr(
+                en,
+                "道具冷却监控已默认启用",
+                "Item cooldown tracking is always active",
+            ))
+            .color(palette.section_text)
+            .strong(),
         );
         ui.add_space(4.0);
         ui.label(
@@ -746,7 +760,133 @@ impl SettingsPanel {
             .color(palette.text_muted)
             .size(12.0),
         );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tr(
+                en,
+                "冷却结束时的短提示音在「计时」页开关。空槽位在对局中不占位置。",
+                "The ready cue is toggled on the Timers page. Empty slots stay hidden in a match.",
+            ))
+            .color(palette.text_muted)
+            .size(12.0),
+        );
         false
+    }
+
+    fn attention_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut Config,
+        palette: &PanelPalette,
+    ) -> bool {
+        let mut changed = false;
+        let en = config.language_is_en();
+        ui.label(
+            RichText::new(tr(en, "对局注意力", "Match attention"))
+                .color(palette.section_text)
+                .strong(),
+        );
+        ui.add_space(2.0);
+        ui.label(RichText::new(tr(en, "计时详略", "Timer detail")).color(palette.text_primary));
+        let modes = [
+            (TimerPresence::Always, tr(en, "始终完整", "Always full")),
+            (
+                TimerPresence::Compact,
+                tr(en, "远离刷新时收成细条", "Thin until the alert"),
+            ),
+            (
+                TimerPresence::AlertOnly,
+                tr(en, "仅在预警时出现", "Show only while alerting"),
+            ),
+        ];
+        for (mode, label) in modes {
+            let selected = config.attention.timer_presence == mode;
+            if ui.selectable_label(selected, label).clicked() && !selected {
+                config.attention.timer_presence = mode;
+                changed = true;
+            }
+        }
+        ui.label(
+            RichText::new(tr(
+                en,
+                "编辑模式仍按完整尺寸显示，方便摆放。进入对局后，高于预警阈值的计时按上面收起；进入预警，或拉野窗口打开，就恢复完整大小。关键预警条只收集这些紧急项。阈值设为 0 时，普通计时保持收起，只有拉野窗口会展开。",
+                "Edit Mode always draws full-size frames. In a match, timers above the alert threshold follow the choice above, then expand when they become urgent or the stack window opens. Critical Alerts only lists those urgent timers. At threshold 0, ordinary timers stay quiet and only the stack window expands.",
+            ))
+            .color(palette.text_muted)
+            .size(12.0),
+        );
+
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(tr(en, "短提示音", "Cue sounds"))
+                .color(palette.section_text)
+                .strong(),
+        );
+        if ui
+            .checkbox(
+                &mut config.attention.sound_enabled,
+                tr(en, "开启短提示音", "Enable cue sounds"),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr(en, "音量", "Volume")).color(palette.text_primary));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut config.attention.sound_volume)
+                        .range(0u8..=100)
+                        .suffix("%"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .button(tr(en, "试听神符音", "Preview rune cue"))
+                .clicked()
+            {
+                self.preview_chime = true;
+            }
+        });
+        if ui
+            .checkbox(
+                &mut config.attention.sound_stack,
+                tr(en, "拉野窗口打开", "Stack window opens"),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        if ui
+            .checkbox(
+                &mut config.attention.sound_power,
+                tr(en, "中路神符进入预警", "Power rune enters alert"),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        if ui
+            .checkbox(
+                &mut config.attention.sound_items,
+                tr(en, "道具冷却结束", "Item cooldown finishes"),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        ui.label(
+            RichText::new(tr(
+                en,
+                "刚进入对局时，已经在倒计时中的事件不会补响。只有之后从平静跨过这些时刻才响一声。暂停和编辑模式里的预览都不会出声。总开关关掉时，这三项不会出声。",
+                "Events already counting when you join stay silent. A cue plays only when one later crosses into that moment. Pause and Edit Mode previews stay silent. With the master switch off, none of the three play.",
+            ))
+            .color(palette.text_muted)
+            .size(12.0),
+        );
+        changed
     }
 
     fn minimap_page(
@@ -799,13 +939,19 @@ impl SettingsPanel {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui
-                .checkbox(&mut config.bars.enemies.visible, tr(en, "已出现", "Visible"))
+                .checkbox(
+                    &mut config.bars.enemies.visible,
+                    tr(en, "已出现", "Visible"),
+                )
                 .changed()
             {
                 changed = true;
             }
             if ui
-                .checkbox(&mut config.bars.enemies.missing, tr(en, "未出现", "Missing"))
+                .checkbox(
+                    &mut config.bars.enemies.missing,
+                    tr(en, "未出现", "Missing"),
+                )
                 .changed()
             {
                 changed = true;
@@ -949,9 +1095,7 @@ fn launch_line(
                     "Launch options: {enabled}/{total} local accounts have -gamestateintegration"
                 )
             } else {
-                format!(
-                    "启动项：全部本地账号中 {enabled}/{total} 个已包含 -gamestateintegration"
-                )
+                format!("启动项：全部本地账号中 {enabled}/{total} 个已包含 -gamestateintegration")
             };
             (color, text)
         }
@@ -959,8 +1103,12 @@ fn launch_line(
             let Some(acc) = status.account_by_id(id) else {
                 return (
                     palette.text_muted,
-                    tr(en, "启动项：未选择账号", "Launch options: no account selected")
-                        .to_string(),
+                    tr(
+                        en,
+                        "启动项：未选择账号",
+                        "Launch options: no account selected",
+                    )
+                    .to_string(),
                 );
             };
             if acc.localconfig.is_none() {
@@ -1004,7 +1152,12 @@ fn launch_line(
         }
         None => (
             palette.text_muted,
-            tr(en, "启动项：未找到可用账号", "Launch options: no account found").to_string(),
+            tr(
+                en,
+                "启动项：未找到可用账号",
+                "Launch options: no account found",
+            )
+            .to_string(),
         ),
     }
 }
@@ -1267,9 +1420,11 @@ fn join_outcome(report: &ActionReport, en: bool, install: bool) -> String {
     };
     let launch = match &report.launch {
         LaunchOutcome::Added => tr(en, "已加上启动项。", "The launch option was added."),
-        LaunchOutcome::AlreadyPresent => {
-            tr(en, "启动项里本来就有。", "The launch option was already present.")
-        }
+        LaunchOutcome::AlreadyPresent => tr(
+            en,
+            "启动项里本来就有。",
+            "The launch option was already present.",
+        ),
         LaunchOutcome::Removed => tr(en, "已去掉启动项。", "The launch option was removed."),
         LaunchOutcome::AlreadyAbsent => tr(
             en,
@@ -1280,9 +1435,15 @@ fn join_outcome(report: &ActionReport, en: bool, install: bool) -> String {
             updated, failed, ..
         } => {
             return if en {
-                format!("{cfg} Batch launch update: {updated} updated, {} failed.", failed.len())
+                format!(
+                    "{cfg} Batch launch update: {updated} updated, {} failed.",
+                    failed.len()
+                )
             } else {
-                format!("{cfg}批量处理启动项：更新 {updated} 个，失败 {} 个。", failed.len())
+                format!(
+                    "{cfg}批量处理启动项：更新 {updated} 个，失败 {} 个。",
+                    failed.len()
+                )
             };
         }
         LaunchOutcome::SkippedSteamRunning => tr(

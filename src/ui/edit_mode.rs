@@ -1,6 +1,4 @@
-use crate::config::{
-    Bars, COMPACT_LAYOUT_KEY, DEFAULT_LAYOUT_KEY, HudConfig, HudLayout, WidgetId, WidgetStyle,
-};
+use crate::config::{Bars, DEFAULT_LAYOUT_KEY, HudConfig, HudLayout, WidgetId, WidgetStyle};
 use crate::ui::paint;
 use crate::ui::theme::{self, PanelPalette, UiTheme, rgba};
 use eframe::egui::{self, Align2, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
@@ -57,6 +55,11 @@ impl EditModeState {
 
     pub fn is_dirty(&self) -> bool {
         self.draft != self.original
+    }
+
+    /// 托盘已经把当前方案写进配置。方案切换本身不再算未保存改动。
+    pub fn accept_saved_scheme(&mut self, key: &str) {
+        self.original.active_layout = key.to_string();
     }
 
     pub fn handle_escape(&mut self) -> EditAction {
@@ -399,7 +402,7 @@ impl EditModeState {
                             .width(185.0)
                             .selected_text(current_name)
                             .show_ui(ui, |ui| {
-                                let keys: Vec<String> = self.draft.layouts.keys().cloned().collect();
+                                let keys = self.draft.ordered_layout_keys();
                                 for key in keys {
                                     let label =
                                         HudConfig::layout_display_name(&key, en).to_string();
@@ -413,36 +416,25 @@ impl EditModeState {
                             });
 
                         if ui.button(tr(en, "重置预设", "Reset")).clicked() {
-                            let preset = if self.draft.active_layout == COMPACT_LAYOUT_KEY {
-                                HudLayout::compact_preset()
-                            } else {
-                                HudLayout::standard_preset()
-                            };
+                            let preset = HudLayout::preset_for_key(&self.draft.active_layout)
+                                .unwrap_or_else(HudLayout::standard_preset);
                             *self.draft.current_layout_mut() = preset;
                         }
 
-                        let is_builtin = matches!(
-                            self.draft.active_layout.as_str(),
-                            DEFAULT_LAYOUT_KEY | COMPACT_LAYOUT_KEY
-                        );
-                        let can_delete = !is_builtin && self.draft.layouts.len() > 1;
+                        let can_delete = !HudConfig::is_builtin_layout(&self.draft.active_layout)
+                            && self.draft.layouts.len() > 1;
                         if ui
                             .add_enabled(can_delete, egui::Button::new(tr(en, "删除", "Delete")))
                             .clicked()
                         {
                             let key = self.draft.active_layout.clone();
                             self.draft.layouts.remove(&key);
-                            self.draft.active_layout =
-                                if self.draft.layouts.contains_key(DEFAULT_LAYOUT_KEY) {
-                                    DEFAULT_LAYOUT_KEY.to_string()
-                                } else {
-                                    self.draft
-                                        .layouts
-                                        .keys()
-                                        .next()
-                                        .cloned()
-                                        .unwrap_or_else(|| DEFAULT_LAYOUT_KEY.to_string())
-                                };
+                            self.draft.active_layout = self
+                                .draft
+                                .ordered_layout_keys()
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| DEFAULT_LAYOUT_KEY.to_string());
                         }
                     });
 
@@ -466,7 +458,7 @@ impl EditModeState {
                             .clicked()
                         {
                             let name = trimmed.to_string();
-                            if matches!(name.as_str(), DEFAULT_LAYOUT_KEY | COMPACT_LAYOUT_KEY)
+                            if HudConfig::is_builtin_layout(&name)
                                 || self.draft.layouts.contains_key(&name)
                             {
                                 self.layout_name_error = Some(
@@ -489,6 +481,15 @@ impl EditModeState {
                     if let Some(err) = &self.layout_name_error {
                         ui.label(RichText::new(err).color(palette.status_error).size(11.5));
                     }
+                    ui.label(
+                        RichText::new(tr(
+                            en,
+                            "右键托盘的「布局方案」列出当前方案，点一下即可切换。未保存的框体改动仍要点「保存并锁定」。",
+                            "Right-click the tray, open Layout, and pick a scheme. Unsaved frame edits still need Save & Lock.",
+                        ))
+                        .color(palette.text_muted)
+                        .size(12.0),
+                    );
 
                     ui.add_space(6.0);
                     ui.separator();
@@ -953,12 +954,18 @@ struct SnapTarget {
 
 fn edge_and_center(min: f32, max: f32) -> [SnapTarget; 3] {
     [
-        SnapTarget { pos: min, edge: true },
+        SnapTarget {
+            pos: min,
+            edge: true,
+        },
         SnapTarget {
             pos: (min + max) * 0.5,
             edge: false,
         },
-        SnapTarget { pos: max, edge: true },
+        SnapTarget {
+            pos: max,
+            edge: true,
+        },
     ]
 }
 
@@ -1012,9 +1019,9 @@ fn snap_axis(
                 guide: target.pos,
                 anchor,
             };
-            let better = best
-                .as_ref()
-                .is_none_or(|existing| (key.0, key.1, key.2, key.3) < (existing.0, existing.1, existing.2, existing.3));
+            let better = best.as_ref().is_none_or(|existing| {
+                (key.0, key.1, key.2, key.3) < (existing.0, existing.1, existing.2, existing.3)
+            });
             if better {
                 best = Some((key.0, key.1, key.2, key.3, choice));
             }

@@ -17,7 +17,11 @@ pub fn draw_outlined_text(
     let rect = align.anchor_size(pos, galley.size());
     let origin = rect.min;
     for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (1.0, 1.0)] {
-        painter.galley_with_override_text_color(origin + Vec2::new(dx, dy), galley.clone(), outline);
+        painter.galley_with_override_text_color(
+            origin + Vec2::new(dx, dy),
+            galley.clone(),
+            outline,
+        );
     }
     painter.galley(origin, galley, fg);
 }
@@ -33,6 +37,7 @@ pub struct WowBarSpec<'a> {
     pub opacity: f32,
     pub urgent: bool,
     pub emphasized: bool,
+    pub quiet: bool,
     pub time_sec: f64,
 }
 
@@ -51,10 +56,8 @@ pub fn draw_wow_bar(painter: &Painter, spec: &WowBarSpec<'_>) {
         inner.min,
         Pos2::new((inner.min.x + stripe_w).min(inner.max.x), inner.max.y),
     );
-    let content_rect = Rect::from_min_max(
-        Pos2::new(stripe_rect.max.x + 1.0, inner.min.y),
-        inner.max,
-    );
+    let content_rect =
+        Rect::from_min_max(Pos2::new(stripe_rect.max.x + 1.0, inner.min.y), inner.max);
 
     // 左侧高饱和类别色条（无图标时的核心辨识锚点）
     painter.rect_filled(stripe_rect, 1.0, with_opacity(spec.stripe_color, op));
@@ -63,7 +66,8 @@ pub fn draw_wow_bar(painter: &Painter, spec: &WowBarSpec<'_>) {
     let ratio = spec.ratio.clamp(0.0, 1.0);
     let fill_w = (content_rect.width() * ratio).max(0.0);
     if fill_w > 0.5 {
-        let fill_rect = Rect::from_min_size(content_rect.min, Vec2::new(fill_w, content_rect.height()));
+        let fill_rect =
+            Rect::from_min_size(content_rect.min, Vec2::new(fill_w, content_rect.height()));
         let mid_y = fill_rect.center().y;
         let top_half = Rect::from_min_max(fill_rect.min, Pos2::new(fill_rect.max.x, mid_y));
         let bot_half = Rect::from_min_max(Pos2::new(fill_rect.min.x, mid_y), fill_rect.max);
@@ -77,12 +81,15 @@ pub fn draw_wow_bar(painter: &Painter, spec: &WowBarSpec<'_>) {
         let gloss = Rect::from_min_size(fill_rect.min, Vec2::new(fill_rect.width(), 1.2));
         painter.rect_filled(gloss, 0.0, with_opacity(BAR_INNER_HIGHLIGHT, op));
 
-        // 进度右边缘发光游标（Spark，对齐参考图 3）
-        if ratio > 0.02 && ratio < 0.995 {
+        // 进度右边缘发光游标。细条状态去掉高光，避免远离刷新时仍然抢视线。
+        if !spec.quiet && ratio > 0.02 && ratio < 0.995 {
             let edge_x = fill_rect.max.x;
             let glow_w = if spec.emphasized { 14.0 } else { 9.0 };
             let outer_glow = Rect::from_min_max(
-                Pos2::new((edge_x - glow_w).max(content_rect.min.x), content_rect.min.y),
+                Pos2::new(
+                    (edge_x - glow_w).max(content_rect.min.x),
+                    content_rect.min.y,
+                ),
                 Pos2::new((edge_x + 3.0).min(content_rect.max.x), content_rect.max.y),
             );
             painter.rect_filled(
@@ -103,11 +110,7 @@ pub fn draw_wow_bar(painter: &Painter, spec: &WowBarSpec<'_>) {
                 Pos2::new((edge_x - 1.0).max(content_rect.min.x), content_rect.min.y),
                 Pos2::new((edge_x + 0.8).min(content_rect.max.x), content_rect.max.y),
             );
-            painter.rect_filled(
-                spark_core,
-                0.0,
-                with_opacity(Color32::WHITE, op * 0.88),
-            );
+            painter.rect_filled(spark_core, 0.0, with_opacity(Color32::WHITE, op * 0.88));
         }
     }
 
@@ -151,7 +154,10 @@ pub fn draw_wow_bar(painter: &Painter, spec: &WowBarSpec<'_>) {
         .min(content_rect.width() * 0.45);
     let left_clip_rect = Rect::from_min_max(
         Pos2::new(content_rect.min.x + 2.0, content_rect.min.y),
-        Pos2::new((content_rect.max.x - right_reserve).max(content_rect.min.x + 12.0), content_rect.max.y),
+        Pos2::new(
+            (content_rect.max.x - right_reserve).max(content_rect.min.x + 12.0),
+            content_rect.max.y,
+        ),
     );
     let left_clip = painter.with_clip_rect(left_clip_rect);
     draw_outlined_text(
@@ -200,10 +206,7 @@ pub fn draw_wow_tile(painter: &Painter, spec: &WowTileSpec<'_>) {
     let ratio = spec.ratio.clamp(0.0, 1.0);
     let fill_h = inner.height() * ratio;
     if fill_h > 0.5 {
-        let fill_rect = Rect::from_min_max(
-            Pos2::new(inner.min.x, inner.max.y - fill_h),
-            inner.max,
-        );
+        let fill_rect = Rect::from_min_max(Pos2::new(inner.min.x, inner.max.y - fill_h), inner.max);
         painter.rect_filled(
             fill_rect,
             1.5,
@@ -225,7 +228,12 @@ pub fn draw_wow_tile(painter: &Painter, spec: &WowTileSpec<'_>) {
     } else {
         with_opacity(spec.border_color, op)
     };
-    painter.rect_stroke(rect, corner, Stroke::new(2.2, border_col), StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        corner,
+        Stroke::new(2.2, border_col),
+        StrokeKind::Inside,
+    );
     painter.rect_stroke(
         rect,
         corner,
@@ -289,7 +297,10 @@ pub fn draw_enemy_pill(
     opacity: f32,
 ) {
     painter.rect_filled(rect, 2.5, with_opacity(BAR_TRACK, opacity));
-    let stripe = Rect::from_min_size(rect.min + Vec2::new(1.0, 1.0), Vec2::new(3.0, rect.height() - 2.0));
+    let stripe = Rect::from_min_size(
+        rect.min + Vec2::new(1.0, 1.0),
+        Vec2::new(3.0, rect.height() - 2.0),
+    );
     painter.rect_filled(stripe, 1.0, with_opacity(stripe_color, opacity));
     painter.rect_stroke(
         rect,
@@ -350,8 +361,14 @@ pub fn draw_edit_grid(painter: &Painter, screen: Rect, grid_size: f32) {
 
     // 屏幕十字中心基准线
     let center_stroke = Stroke::new(1.2, rgba(244, 206, 112, 110));
-    painter.line_segment([Pos2::new(cx, screen.min.y), Pos2::new(cx, screen.max.y)], center_stroke);
-    painter.line_segment([Pos2::new(screen.min.x, cy), Pos2::new(screen.max.x, cy)], center_stroke);
+    painter.line_segment(
+        [Pos2::new(cx, screen.min.y), Pos2::new(cx, screen.max.y)],
+        center_stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(screen.min.x, cy), Pos2::new(screen.max.x, cy)],
+        center_stroke,
+    );
 }
 
 /// 绘制 HUD 编辑模式组件天蓝色高亮框（选中或悬停时显示顶部标题徽章，避免多框体堆叠遮挡）
@@ -393,7 +410,11 @@ pub fn draw_edit_widget_frame(
         box_rect.left_bottom(),
         box_rect.right_bottom(),
     ] {
-        painter.rect_filled(Rect::from_center_size(corner, Vec2::splat(hs)), 1.0, handle_color);
+        painter.rect_filled(
+            Rect::from_center_size(corner, Vec2::splat(hs)),
+            1.0,
+            handle_color,
+        );
     }
 
     if !selected && !hovered {
@@ -402,7 +423,8 @@ pub fn draw_edit_widget_frame(
 
     // 仅在选中或悬停时绘制顶部高对比标签条
     let tag_h = 18.0;
-    let tag_w = (title.chars().count() as f32 * 10.5 + 16.0).clamp(72.0, box_rect.width().max(116.0));
+    let tag_w =
+        (title.chars().count() as f32 * 10.5 + 16.0).clamp(72.0, box_rect.width().max(116.0));
     let tag_y = if box_rect.min.y >= tag_h + 2.0 {
         box_rect.min.y - tag_h - 2.0
     } else {
@@ -415,7 +437,12 @@ pub fn draw_edit_widget_frame(
         rgba(30, 88, 152, 240)
     };
     painter.rect_filled(tag_rect, 3.0, tag_bg);
-    painter.rect_stroke(tag_rect, 3.0, Stroke::new(1.0, handle_color), StrokeKind::Inside);
+    painter.rect_stroke(
+        tag_rect,
+        3.0,
+        Stroke::new(1.0, handle_color),
+        StrokeKind::Inside,
+    );
     draw_outlined_text(
         painter,
         tag_rect.center(),
@@ -431,10 +458,16 @@ pub fn draw_edit_widget_frame(
 pub fn draw_snap_guides(painter: &Painter, screen: Rect, x_guides: &[f32], y_guides: &[f32]) {
     let stroke = Stroke::new(1.3, EDIT_SNAP_GUIDE);
     for &x in x_guides {
-        painter.line_segment([Pos2::new(x, screen.min.y), Pos2::new(x, screen.max.y)], stroke);
+        painter.line_segment(
+            [Pos2::new(x, screen.min.y), Pos2::new(x, screen.max.y)],
+            stroke,
+        );
     }
     for &y in y_guides {
-        painter.line_segment([Pos2::new(screen.min.x, y), Pos2::new(screen.max.x, y)], stroke);
+        painter.line_segment(
+            [Pos2::new(screen.min.x, y), Pos2::new(screen.max.x, y)],
+            stroke,
+        );
     }
 }
 
