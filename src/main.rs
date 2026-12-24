@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod capture;
 mod catalog;
 mod config;
 mod dota_setup;
@@ -112,10 +113,17 @@ fn serve(options: &Options) -> Result<(), String> {
     println!("监听 http://{}", options.bind);
     println!("token {}", options.token);
     println!("输出目录 {}", out_dir.display());
+    if options.save_all {
+        println!(
+            "整场收包：出现对局号后写入 {}\\<对局号>\\ ，正文按收到的字节原样保存",
+            out_dir.display()
+        );
+    }
     println!("等待 Dota 的 POST。Ctrl+C 结束。");
     println!("浏览器打开 http://{}/ 可以看当前字段数量。", options.bind);
 
     let catalog = Arc::new(Mutex::new(Catalog::default()));
+    let mut recorder = capture::MatchRecorder::new(&out_dir);
     let mut accepted = 0_u64;
     let mut richest_leaves: HashMap<String, usize> = HashMap::new();
 
@@ -191,16 +199,34 @@ fn serve(options: &Options) -> Result<(), String> {
             }
         }
 
-        if options.save_all {
-            let stamp = format!("{accepted:06}");
-            let path = out_dir.join("all").join(format!("{stamp}.json"));
-            if let Err(error) = write_numbered(&path, &value) {
-                eprintln!("保存原始载荷失败：{error}");
+        let saved_note = if options.save_all {
+            match recorder.record(&bytes, &value) {
+                Ok(capture::Recorded::Skipped) => String::new(),
+                Ok(capture::Recorded::Closed { match_id, packets }) => {
+                    println!("对局 {match_id} 记录结束，共 {packets} 包");
+                    String::new()
+                }
+                Ok(capture::Recorded::Stored(stored)) => {
+                    if let Some((match_id, packets)) = stored.closed_match {
+                        println!("对局 {match_id} 记录结束，共 {packets} 包");
+                    }
+                    if let Some(match_id) = &stored.opened_match {
+                        let folder = stored.path.parent().unwrap_or(&out_dir);
+                        println!("对局 {match_id} 开始记录：{}", folder.display());
+                    }
+                    format!("  写入 {}", stored.path.display())
+                }
+                Err(error) => {
+                    eprintln!("保存对局收包失败：{error}");
+                    String::new()
+                }
             }
-        }
+        } else {
+            String::new()
+        };
 
         println!(
-            "第 {accepted} 包  {marker}  字段 {}  新增 {}",
+            "第 {accepted} 包  {marker}  字段 {}  新增 {}{saved_note}",
             catalog
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -255,14 +281,6 @@ fn count_leaves(value: &Value) -> usize {
         }
         _ => 1,
     }
-}
-
-fn write_numbered(path: &Path, value: &Value) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
-    fs::write(path, bytes)
 }
 
 fn text_response(status: u16, body: &'static str) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
@@ -403,7 +421,7 @@ impl Options {
 
 fn help_text() -> String {
     format!(
-        "用法：dota2-tips [--bind {DEFAULT_BIND}] [--token {DEFAULT_TOKEN}]\n       dota2-tips --capture [--out {DEFAULT_OUT}] [--save-all] [--self-test]\n右键系统托盘图标可进入「HUD 编辑模式」或「设置」（含 Dota 自动安装/卸载）。采集字段仍用 --capture。"
+        "用法：dota2-tips [--bind {DEFAULT_BIND}] [--token {DEFAULT_TOKEN}]\n       dota2-tips --capture [--out {DEFAULT_OUT}] [--save-all] [--self-test]\n右键系统托盘图标可进入「HUD 编辑模式」或「设置」（含 Dota 自动安装/卸载）。\n--capture 只采集字段，不显示 HUD。加上 --save-all 后，从对局号第一次出现开始，按对局号建目录，把这场的每一包原文写入该目录，直到回到主界面或换成下一场。"
     )
 }
 

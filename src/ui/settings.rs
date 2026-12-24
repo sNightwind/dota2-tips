@@ -22,7 +22,6 @@ enum SetupMsg {
 pub enum SettingsTab {
     Install,
     Timing,
-    Cooldown,
     Minimap,
 }
 
@@ -31,7 +30,6 @@ impl SettingsTab {
         match self {
             Self::Install => "install",
             Self::Timing => "timing",
-            Self::Cooldown => "cooldown",
             Self::Minimap => "minimap",
         }
     }
@@ -187,7 +185,6 @@ impl SettingsPanel {
                         changed |= self.install_page(ui, config, palette, gsi_seen, listen_error)
                     }
                     SettingsTab::Timing => changed |= self.timing_page(ui, config, palette),
-                    SettingsTab::Cooldown => changed |= self.cooldown_page(ui, config, palette),
                     SettingsTab::Minimap => changed |= self.minimap_page(ui, config, palette),
                 });
 
@@ -230,7 +227,6 @@ impl SettingsPanel {
         let tabs = [
             (SettingsTab::Install, tr(en, "安装", "Install")),
             (SettingsTab::Timing, tr(en, "计时", "Timers")),
-            (SettingsTab::Cooldown, tr(en, "冷却", "Cooldown")),
             (SettingsTab::Minimap, tr(en, "小地图", "Minimap")),
         ];
         ui.horizontal(|ui| {
@@ -722,55 +718,6 @@ impl SettingsPanel {
                 );
             });
         changed
-    }
-
-    fn cooldown_page(
-        &mut self,
-        ui: &mut egui::Ui,
-        config: &mut Config,
-        palette: &PanelPalette,
-    ) -> bool {
-        let en = config.language_is_en();
-        ui.label(
-            RichText::new(tr(
-                en,
-                "道具冷却监控已默认启用",
-                "Item cooldown tracking is always active",
-            ))
-            .color(palette.section_text)
-            .strong(),
-        );
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(tr(
-                en,
-                "自动监控物品栏 1~6、回城卷轴（TP）与中立装备共 8 个独立槽位的冷却与就绪状态。",
-                "Automatically tracks cooldown and ready state across item slots 1-6, TP Scroll, and Neutral Item (8 independent slots).",
-            ))
-            .color(palette.text_primary)
-            .size(12.5),
-        );
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(tr(
-                en,
-                "如需隐藏特定槽位、调整摆放位置，或将单个槽位切换为「计时条 / 倒计时方格」，请点击下方「打开 HUD 编辑模式」。",
-                "To show/hide individual slots, reposition them, or switch between Timer Bar and Countdown Tile, open HUD Edit Mode below.",
-            ))
-            .color(palette.text_muted)
-            .size(12.0),
-        );
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(tr(
-                en,
-                "冷却结束时的短提示音在「计时」页开关。空槽位在对局中不占位置。",
-                "The ready cue is toggled on the Timers page. Empty slots stay hidden in a match.",
-            ))
-            .color(palette.text_muted)
-            .size(12.0),
-        );
-        false
     }
 
     fn attention_section(
